@@ -14,6 +14,7 @@ assert(functionMatch, 'one-click update state functions are missing');
 let busy = false;
 let snapshot;
 let resumePoll;
+let checksStarted = 0;
 const runId = 'run.12345678';
 for (const method of [ 'update_checks_start', 'update_checks_status' ])
 	assert.match(overviewSource, new RegExp("method: '" + method + "',[^}]*nobatch: true,\\s+reject: true"));
@@ -41,7 +42,7 @@ const { updateOneClickUpdateButton, refreshOneClickUpdateCheck } = getUpdateStat
 	(template, ...args) => template.replace(/%s/g, () => args.shift()),
 	() => 'installed versions',
 	message => message,
-	() => Promise.resolve({ ok: true, run_id: runId }),
+	() => { checksStarted++; return Promise.resolve({ ok: true, run_id: runId }); },
 	id => {
 		assert.strictEqual(id, runId);
 		return Promise.resolve(snapshot);
@@ -52,8 +53,12 @@ const { updateOneClickUpdateButton, refreshOneClickUpdateCheck } = getUpdateStat
 async function test() {
 	const button = elements['localclash-one-click-update-button'];
 	const status = elements['localclash-one-click-update-status'];
+	await refreshOneClickUpdateCheck({}, true);
+	assert.strictEqual(checksStarted, 0, 'reopening during an update must not start another release check');
+	assert.strictEqual(status.textContent, '更新完成后检查版本。');
 	snapshot = { ok: true, run_id: runId, luci: null, core: { ok: true, update_available: true, latest_version: 'v0.126' } };
 	const check = refreshOneClickUpdateCheck({});
+	assert.strictEqual(checksStarted, 1);
 
 	updateOneClickUpdateButton({ running: false });
 	assert.strictEqual(button.disabled, false, 'a pending version check must leave one-click update available');

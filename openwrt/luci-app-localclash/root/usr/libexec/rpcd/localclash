@@ -1187,7 +1187,7 @@ with_lock() {
 }
 
 with_update_check_lock() {
-	local kind lock_dir lock_pid rc
+	local kind lock_dir lock_pid rc LOG
 	kind="$1"
 	shift
 	case "$kind" in
@@ -1197,6 +1197,8 @@ with_update_check_lock() {
 			return 1
 			;;
 	esac
+	mkdir -p "$UPDATE_CHECK_DIR" || { fail "update_check_state_failed" "无法建立版本检查状态。"; return 1; }
+	LOG="$UPDATE_CHECK_DIR/$kind.log"
 	lock_dir="${UPDATE_CHECK_LOCK_BASE}.${kind}"
 	if [ -d "$lock_dir" ]; then
 		lock_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
@@ -1217,6 +1219,7 @@ with_update_check_lock() {
 	fi
 	printf '%s\n' "$$" > "$lock_dir/pid"
 	trap 'rm -rf "$lock_dir" 2>/dev/null || true' EXIT INT TERM
+	: > "$LOG"
 	"$@"
 	rc=$?
 	rm -rf "$lock_dir"
@@ -1265,7 +1268,7 @@ update_checks_start() (
 		write_update_check_result "$dir" luci &
 		write_update_check_result "$dir" core &
 		wait
-	) 9>&- </dev/null >>"$LOG" 2>&1 &
+	) 9>&- </dev/null >"$dir/worker.log" 2>&1 &
 	printf '%s\n' "$run_id" > "$UPDATE_CHECK_DIR/current.tmp" && mv "$UPDATE_CHECK_DIR/current.tmp" "$UPDATE_CHECK_DIR/current" || {
 		fail "update_check_state_failed" "无法记录版本检查状态。"; return;
 	}
@@ -5411,8 +5414,7 @@ bootstrap_logs() {
 		awk '
 			BEGIN { printf "{\"ok\":true,\"complete\":true,\"logs\":[" }
 			{
-				gsub(/\\/, "\\\\")
-				gsub(/"/, "\\\"")
+				gsub(/["\\]/, "\\\\&")
 				gsub(/\t/, "\\t")
 				gsub(/\r/, "\\r")
 				printf "%s\"%s\"", sep, $0

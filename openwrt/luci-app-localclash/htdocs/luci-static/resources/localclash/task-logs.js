@@ -17,9 +17,12 @@ return baseclass.extend({
 		var timer;
 		var pending;
 		var finalRead;
+		var generation = 0;
 
-		function updateLogs() {
+		function updateLogs(requestGeneration) {
 			return callBootstrapLogs().then(function(result) {
+				if (requestGeneration !== generation)
+					return;
 				var lines = result.logs || [];
 				var text = lines.length ? lines.join('\n') : _('等待任务输出…');
 				if (output.textContent !== text) {
@@ -29,25 +32,37 @@ return baseclass.extend({
 				if (!finalRead)
 					onProgress();
 			}).catch(function(err) {
-				if (!finalRead && onError)
+				if (requestGeneration === generation && !finalRead && onError)
 					onError(err);
 			});
 		}
 
 		function poll() {
-			pending = (isVisible && !isVisible() ? Promise.resolve() : updateLogs()).finally(function() {
+			if (pending || finalRead)
+				return;
+			window.clearTimeout(timer);
+			var requestGeneration = generation;
+			pending = (isVisible && !isVisible() ? Promise.resolve() : updateLogs(requestGeneration)).finally(function() {
 				pending = null;
-				if (!finalRead)
+				if (finalRead)
+					return;
+				if (requestGeneration !== generation)
+					poll();
+				else
 					timer = window.setTimeout(poll, 1000);
 			});
 		}
 
 		return {
 			start: poll,
+			refresh: function() {
+				generation++;
+				poll();
+			},
 			finish: function() {
 				if (!finalRead) {
 					window.clearTimeout(timer);
-					finalRead = Promise.resolve(pending).then(updateLogs);
+					finalRead = Promise.resolve(pending).then(function() { return updateLogs(generation); });
 				}
 				return finalRead;
 			}

@@ -12,6 +12,8 @@ awk '/^method="\$\{1:-\}"/ { exit } { print }' "${helper}" > "${tmp_dir}/functio
 
 LOG="${tmp_dir}/helper.log"
 UPDATE_CHECK_LOCK_BASE="${tmp_dir}/update-check"
+UPDATE_CHECK_DIR="${tmp_dir}/checks"
+printf 'running update\n' > "$LOG"
 
 fail_test() {
 	printf 'test-rpcd-update-check-singleflight: %s\n' "$*" >&2
@@ -19,6 +21,7 @@ fail_test() {
 }
 
 slow_check() {
+	log_line "metadata request"
 	touch "${tmp_dir}/started"
 	sleep 1
 	ok '"changed":false,"summary":"done"'
@@ -38,6 +41,9 @@ printf '%s\n' "$second" | grep -q '"ok":false' || fail_test "overlapping check d
 printf '%s\n' "$second" | grep -q '"code":"core_update_check_in_progress"' || fail_test "overlapping check code mismatch: ${second}"
 
 wait "$first_pid"
+grep -q 'metadata request' "$UPDATE_CHECK_DIR/core.log" || fail_test "version check diagnostics missing"
+grep -q '拒绝重叠' "$UPDATE_CHECK_DIR/core.log" || fail_test "overlap diagnostics missing"
+[ "$(cat "$LOG")" = 'running update' ] || fail_test "a version check wrote into the active task log"
 grep -q '"ok":true' "${tmp_dir}/first.json" || fail_test "first check did not complete"
 [ ! -d "${UPDATE_CHECK_LOCK_BASE}.core" ] || fail_test "completed check leaked its lock"
 

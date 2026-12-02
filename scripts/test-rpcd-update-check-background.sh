@@ -16,6 +16,7 @@ sed -n 's/.*"run_id":"\([^"]*\)".*/\1/p'
 SH
 cat > "$fixture/check" <<'SH'
 #!/bin/sh
+echo "checking $2" >&2
 case "$2" in
 	luci_update_check) printf '{"ok":true,"update_available":false}\n' ;;
 	core_update_check)
@@ -57,6 +58,8 @@ for _ in {1..50}; do
 done
 complete="$(status_check "$run")"
 [[ "$complete" == *'"core":{"ok":false,"message":"endpoint timed out"}'* ]]
+grep -qx 'checking luci_update_check' "$fixture/runs/$run/worker.log"
+grep -qx 'checking core_update_check' "$fixture/runs/$run/worker.log"
 fresh="$(start_check)"
 [[ -n "$fresh" && "$fresh" != "$run" ]]
 [ "$(status_check "$run")" = "$complete" ]

@@ -410,13 +410,22 @@ function trackTask(title, startPromise, options) {
 	var lastPhase = options.task && options.task.update_phase;
 
 	if (options.oneClickUpdate) {
+		modal.reopen = function() {
+			if (modal.isVisible())
+				return;
+			modal.logOutput.textContent = _('正在读取最新任务日志…');
+			modal.show();
+			showProgress();
+			if (logs)
+				logs.refresh();
+		};
 		oneClickUpdateModal = modal;
 		updateOneClickUpdateButton(options.task || { task: 'one_click_update', running: true });
 	}
 
 	function showProgress() {
 		var elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-		modal.statusLine.textContent = options.resume ? formatText(_('正在恢复任务进度，已等待 %s 秒。'), elapsed) : formatText(_('任务执行中，已等待 %s 秒。'), elapsed);
+		modal.statusLine.textContent = formatText(_('任务已执行 %s 秒。'), elapsed);
 	}
 
 	function showLogError(err) {
@@ -431,6 +440,8 @@ function trackTask(title, startPromise, options) {
 				throw new Error(_('任务记录已变化，请查看最近任务结果。'));
 			if (taskId && (!task || task.task_id !== taskId))
 				throw new Error(_('任务记录已变化，请查看最近任务结果并核对运行时状态。'));
+			if (task && task.started_at > 0)
+				startedAt = task.started_at * 1000;
 			if (options.oneClickUpdate) {
 				if (task.running && task.update_phase && !lastPhase)
 					modal.minimize();
@@ -551,14 +562,31 @@ function liveTaskButton(label, handler, extraClass, options) {
 	}, [ label ]);
 }
 
-function recentTaskButton() {
-	return liveTaskButton(_('查看最近任务'), function() {
-		return callBootstrapTaskStatus().then(function(task) {
-			if (!task || !task.task)
-				return { ok: false, message: _('暂无任务记录。') };
-			return task.done ? task.result : task;
-		});
-	}, null, { cancellable: false });
+function recentTaskButton(label, extraClass) {
+	label = label || _('查看最近任务');
+	return E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button localclash-button ' + (extraClass || ''),
+		'click': function(ev) {
+			var button = ev.currentTarget;
+			if (oneClickUpdateModal)
+				return oneClickUpdateModal.reopen();
+			if (button.disabled)
+				return;
+			button.disabled = true;
+			return callBootstrapTaskStatus().then(function(task) {
+				// Overview status can attach the live update while this read is pending.
+				if (oneClickUpdateModal)
+					return oneClickUpdateModal.reopen();
+				if (!task || !task.task)
+					return trackTask(label, { ok: false, message: _('暂无任务记录。') }, { cancellable: false });
+				return trackTask(taskLabel(task), task.done ? task.result : task, {
+					task: task, startedAt: task.started_at, cancellable: false,
+					oneClickUpdate: task.running === true && task.task === 'one_click_update'
+				});
+			}).catch(function(err) { showError(err); }).finally(function() { button.disabled = false; });
+		}
+	}, [ label ]);
 }
 
 function commandButton(label, handler, extraClass, options) {
@@ -1058,7 +1086,7 @@ function refreshOverviewStatus() {
 		replaceContent('localclash-overview-summary-body', data.ok === false ? summaryErrorTable(statusFailureMessage(data)) : summaryTable(data, takeover, task, state));
 		return Promise.all([
 			data.ok === false ? null : refreshTakeoverStatus(data, task, state),
-			refreshOneClickUpdateCheck(lastOverviewStatusData)
+			refreshOneClickUpdateCheck(lastOverviewStatusData, !!oneClickUpdateModal || (task.running && task.task === 'one_click_update'))
 		]);
 	});
 }
@@ -1166,9 +1194,7 @@ function statePanelActions(state) {
 		return [ liveTaskButton(_('启动并接管'), callRuntimeStartTakeover, 'cbi-button-apply') ];
 
 	if (state.id === 'task_running')
-		return [ liveTaskButton(_('查看任务输出'), function() {
-			return { ok: true, started: true, running: true };
-		}, 'cbi-button-apply', { cancellable: false }) ];
+		return [ recentTaskButton(_('查看任务输出'), 'cbi-button-apply') ];
 
 	if (state.id === 'status_failed')
 		return [
@@ -1336,7 +1362,7 @@ function oneClickUpdateSection() {
 				'style': 'display:none',
 				'click': function() {
 					if (oneClickUpdateModal)
-						oneClickUpdateModal.show();
+						oneClickUpdateModal.reopen();
 				}
 			}, [ _('查看进度') ])
 		]),
@@ -1425,7 +1451,7 @@ function updateOneClickUpdateButton(task) {
 		button.disabled = !!(task && task.running === true);
 }
 
-function refreshOneClickUpdateCheck(data) {
+function refreshOneClickUpdateCheck(data, updating) {
 	var versions = document.getElementById('localclash-current-versions');
 	var status = document.getElementById('localclash-one-click-update-status');
 	var names = [ _('LuCI 界面'), _('localClash 核心') ];
@@ -1435,6 +1461,10 @@ function refreshOneClickUpdateCheck(data) {
 		return Promise.resolve();
 	if (versions)
 		versions.textContent = currentVersionsSummary(data);
+	if (updating) {
+		status.textContent = _('更新完成后检查版本。');
+		return Promise.resolve();
+	}
 	if (!data) {
 		status.textContent = _('状态数据未加载');
 		return Promise.resolve();
