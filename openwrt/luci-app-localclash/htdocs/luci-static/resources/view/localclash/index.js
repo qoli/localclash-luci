@@ -809,7 +809,7 @@ function resumeTaskIfNeeded() {
 	taskResumeChecked = true;
 
 	return callTaskStatus().then(function(task) {
-		if (!task || !task.task || task.task === 'pool_capability')
+		if (!task || !task.task || task.task === 'pool_capability' || task.task === 'one_click_update')
 			return null;
 		if (task.running === true)
 			return trackTask(taskLabel(task), Promise.resolve({ started: true }), {

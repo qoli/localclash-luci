@@ -228,6 +228,32 @@ core_installed() {
 	return 0
 }
 
+(
+	prefer_mihomo_update=1
+	url='https://github.com/example/package'
+	out="$tmp_dir/verified-package"
+	expected="$(printf package | sha256sum | cut -d ' ' -f 1)"
+	fetch_single_url() {
+		printf '%s %s\n' "${3:-ordinary}" "$1" >> "$tmp_dir/fetch-order"
+		case "${3:-ordinary}" in
+			mihomo) printf '%s' "$proxied" > "$2" ;;
+			ordinary) printf package > "$2" ;;
+		esac
+	}
+	github_download_candidates() { printf 'https://mirror.example/package\n'; }
+	for proxied in package corrupt; do
+		: > "$tmp_dir/fetch-order"
+		fetch_url_verified_direct_first "$url" "$out" "$expected" || fail_test "preferred verified fetch failed"
+		[ "$(cat "$out")" = package ] || fail_test "incorrect package committed"
+		[ "$(head -1 "$tmp_dir/fetch-order")" = "mihomo $url" ] || fail_test "original URL did not use Mihomo first"
+		if [ "$proxied" = corrupt ]; then
+			grep -qx 'ordinary https://mirror.example/package' "$tmp_dir/fetch-order" || fail_test "bad checksum did not use independent mirror"
+		else
+			[ "$(wc -l < "$tmp_dir/fetch-order" | tr -d ' ')" = 1 ] || fail_test "verified proxy response made an extra request"
+		fi
+	done
+)
+
 mihomo_core_installed() {
 	trace "mihomo_core_installed"
 	[ -f "${tmp_dir}/mihomo-core" ]

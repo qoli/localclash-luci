@@ -13,7 +13,7 @@ var callBootstrapLogs = rpc.declare({
 return baseclass.extend({
 	read: callBootstrapLogs,
 
-	monitor: function(output, onProgress, onError) {
+	monitor: function(output, onProgress, onError, isVisible) {
 		var timer;
 		var pending;
 		var finalRead;
@@ -35,7 +35,7 @@ return baseclass.extend({
 		}
 
 		function poll() {
-			pending = updateLogs().finally(function() {
+			pending = (isVisible && !isVisible() ? Promise.resolve() : updateLogs()).finally(function() {
 				pending = null;
 				if (!finalRead)
 					timer = window.setTimeout(poll, 1000);

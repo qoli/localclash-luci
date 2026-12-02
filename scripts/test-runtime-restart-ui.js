@@ -77,7 +77,7 @@ function loadView(view, readLogs = async () => ({ logs: ['restart phase'] })) {
 		},
 		window
 	});
-	vm.runInContext('var taskResumeChecked = false;\n' + functionSource, context);
+	vm.runInContext('var taskResumeChecked = false, oneClickUpdateModal = null;\n' + functionSource, context);
 	return { source, state, context, modal: () => state.modals[state.modals.length - 1] };
 }
 
@@ -209,6 +209,47 @@ async function testView(view) {
 	process.stdout.write('PASS ' + view + ': restart task tracking, cancellation, identity, resume, recent results\n');
 }
 
+async function testMinimizedUpdate() {
+	const test = loadView('overview');
+	const { context, state } = test;
+	const flush = () => new Promise(resolve => setImmediate(resolve));
+	const running = { task: 'one_click_update', task_id: 'update-42', running: true };
+	const complete = { ...running, running: false, done: true, result: { ok: true } };
+	let nextStatus;
+	context.callBootstrapTaskStatus = () => new Promise(resolve => { nextStatus = resolve; });
+	context.refreshOverviewStatus = () => Promise.resolve();
+	context.showError = error => { throw error; };
+	const makeModal = context.showTaskModal;
+	let visible = false, automaticHides = 0;
+	context.showTaskModal = (...args) => Object.assign(makeModal(...args), {
+		show() { visible = true; },
+		isVisible() { return visible; },
+		minimize() { automaticHides++; visible = false; },
+		finish() {}
+	});
+
+	const tracking = context.trackTask('一键更新', Promise.resolve({ ...running, started: true }), { oneClickUpdate: true });
+	await flush();
+	const modal = context.oneClickUpdateModal;
+	modal.show();
+	nextStatus(running);
+	await flush();
+	assert.strictEqual(visible, true, 'the download must stay visible before handoff');
+	nextStatus({ ...running, update_phase: 'pools' });
+	await flush();
+	assert.strictEqual(visible, false, 'materials-ready must minimize the live update');
+	modal.show();
+	nextStatus({ ...running, update_phase: 'applying' });
+	await flush();
+	assert.strictEqual(visible, true, 'manually reopened progress must stay visible');
+	assert.strictEqual(automaticHides, 1);
+	assert.strictEqual(state.modals.length, 1, 'reopening must reuse the same task modal');
+	nextStatus(complete);
+	await tracking;
+	assert.strictEqual(context.oneClickUpdateModal, null);
+	assert.strictEqual(JSON.parse(modal.resultOutput.textContent).ok, true);
+}
+
 async function testSlowLogs() {
 	const logReplies = [];
 	const test = loadView('index', () => new Promise(resolve => { logReplies.push(resolve); }));
@@ -239,6 +280,7 @@ async function testSlowLogs() {
 	await testView('overview');
 	await testView('index');
 	await testSlowLogs();
+	await testMinimizedUpdate();
 	process.stdout.write('runtime restart UI tests passed\n');
 })().catch(error => {
 	console.error(error);

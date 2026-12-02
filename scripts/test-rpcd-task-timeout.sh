@@ -41,6 +41,7 @@ fi
 grep -q 'run_with_heartbeat_until_complete "一键更新：正在刷新订阅"' "$helper"
 grep -q 'run_with_heartbeat_until_complete "一键更新：正在同步最新默认策略"' "$helper"
 grep -q 'run_with_heartbeat_until_complete "订阅设置：正在刷新订阅"' "$helper"
+grep -Fq 'run_with_heartbeat_timeout "${LOCALCLASH_TASK_STEP_TIMEOUT:-0}" "一键更新：正在更新 Mihomo 核心"' "$helper"
 
 if run_with_heartbeat "限时下载测试" "$output" sh -c 'sleep 20'; then
 	printf 'test-rpcd-task-timeout: bounded step unexpectedly succeeded\n' >&2

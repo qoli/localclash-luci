@@ -997,7 +997,9 @@ write_task_running() {
 	summary="$1"
 	task="${2:-task}"
 	extra=""
-	if [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
+	if [ "$task" = one_click_update ]; then
+		extra=',"task_id":"'"$(json_escape "$3")"'"'
+	elif [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
 		extra=',"cancellable":false,"task_id":"'"$(json_escape "$3")"'"'
 	fi
 	if [ "$task" = pool_capability ]; then
@@ -1054,7 +1056,9 @@ write_task_done() {
 	completed="$(now_epoch)"
 	cancellable="$(jsonfilter -i "$TASK_STATUS" -e '@.cancellable' 2>/dev/null || true)"
 	extra=""
-	if [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
+	if [ "$task" = one_click_update ]; then
+		extra=',"task_id":"'"$(json_escape "$(jsonfilter -i "$TASK_STATUS" -e '@.task_id')")"'"'
+	elif [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
 		extra=',"cancellable":false,"task_id":"'"$(json_escape "$(jsonfilter -i "$TASK_STATUS" -e '@.task_id')")"'"'
 	elif [ "$cancellable" = false ]; then
 		extra=',"cancellable":false'
@@ -1502,7 +1506,9 @@ fetch_single_url() {
 		[ "$remaining" -ge "$timeout" ] || timeout="$remaining"
 	fi
 	rm -f "$stderr_file" "$output"
-	if [ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${all_proxy:-}${ALL_PROXY:-}" ] && command -v curl >/dev/null 2>&1; then
+	if [ "${3:-}" = mihomo ]; then
+		downloader=mihomo_proxy
+	elif [ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${all_proxy:-}${ALL_PROXY:-}" ] && command -v curl >/dev/null 2>&1; then
 		# curl supports HTTPS downloads through the configured HTTP proxy.
 		downloader="curl"
 	elif command -v uclient-fetch >/dev/null 2>&1; then
@@ -1516,12 +1522,23 @@ fetch_single_url() {
 		return 1
 	fi
 	case "$downloader" in
+		mihomo_proxy) set -- env LOCALCLASH_WORKDIR="$STATE_DIR" "$CORE" update fetch-via-mihomo "$STATE_DIR/.runtime/mihomo/config.yaml" "$url" ;;
 		curl) set -- curl --disable --max-time "$timeout" -fsSL "$url" -o "$output" ;;
 		*) set -- "$downloader" -T "$timeout" -q -O "$output" "$url" ;;
 	esac
 	log_line "下载：开始 downloader=$downloader host=$host timeout=${timeout}s"
-	fetch_with_watchdog "$url" "$timeout" "$@" 2>"$stderr_file"
-	rc=$?
+	if [ "$downloader" = mihomo_proxy ]; then
+		fetch_with_watchdog "$url" "$timeout" "$@" > "$output" 2>"$stderr_file"
+		rc=$?
+		# An older installed Core can still bootstrap this update using mirrors.
+		if [ "$rc" != 0 ] && grep -q 'unknown command "update"' "$stderr_file"; then
+			: > "$stderr_file"
+			log_line "下载：当前核心未提供 Mihomo 下载入口，使用既有下载路径"
+		fi
+	else
+		fetch_with_watchdog "$url" "$timeout" "$@" 2>"$stderr_file"
+		rc=$?
+	fi
 	if [ -s "$stderr_file" ]; then
 		while IFS= read -r line; do
 			log_line "下载器[$downloader]：$line"
@@ -1918,17 +1935,28 @@ fetch_update_metadata() {
 	return 1
 }
 
+fetch_preferred_update() {
+	[ "${prefer_mihomo_update:-0}" = 1 ] && core_installed || return 1
+	fetch_single_url "$1" "$2" mihomo
+}
+
 fetch_url() {
 	local url output tmp candidate
 	url="$1"
 	output="$2"
 	tmp="$output.download.$$"
 	rm -f "$tmp"
+	if fetch_preferred_update "$url" "$tmp"; then
+		commit_download_output "$tmp" "$output" || return 1
+		[ "${3:-}" != report_source ] || printf '%s\n' "$url"
+		return 0
+	fi
 	for candidate in $(github_download_candidates "$url"); do
 		log_line "下载：尝试 $candidate"
 		if fetch_single_url "$candidate" "$tmp"; then
 			commit_download_output "$tmp" "$output" || return 1
 			note_github_candidate_success "$url" "$candidate"
+			[ "${3:-}" != report_source ] || printf '%s\n' "$candidate"
 			return 0
 		fi
 		note_github_candidate_failure "$url" "$candidate"
@@ -1941,6 +1969,10 @@ fetch_url_direct_first() {
 	local url output tmp candidate switched
 	url="$1"
 	output="$2"
+	if [ "${prefer_mihomo_update:-0}" = 1 ]; then
+		fetch_url "$url" "$output" report_source
+		return $?
+	fi
 	switched=false
 	tmp="$output.download.$$"
 	rm -f "$tmp"
@@ -1976,6 +2008,10 @@ fetch_manifest() {
 	output="$2"
 	tmp="$output.download.$$"
 	rm -f "$tmp"
+	if fetch_preferred_update "$url" "$tmp" && jsonfilter -i "$tmp" -e '@.version' >/dev/null 2>&1; then
+		commit_download_output "$tmp" "$output"
+		return $?
+	fi
 	for candidate in $(github_download_candidates "$url"); do
 		log_line "下载：尝试 $candidate"
 		if fetch_single_url "$candidate" "$tmp"; then
@@ -2000,6 +2036,10 @@ fetch_url_verified_direct_first() {
 	output="$2"
 	expected_sha="$3"
 	first_url="${4:-$url}"
+	if [ "${prefer_mihomo_update:-0}" = 1 ]; then
+		fetch_url_verified "$url" "$output" "$expected_sha"
+		return $?
+	fi
 	switched=false
 	tmp="$output.download.$$"
 	rm -f "$tmp"
@@ -2050,6 +2090,14 @@ fetch_url_verified() {
 	expected_sha="$3"
 	tmp="$output.download.$$"
 	rm -f "$tmp"
+	if fetch_preferred_update "$url" "$tmp"; then
+		actual_sha="$(sha256sum "$tmp" | cut -d ' ' -f 1)"
+		if [ "$actual_sha" = "$expected_sha" ]; then
+			commit_download_output "$tmp" "$output"
+			return $?
+		fi
+		log_line "下载：Mihomo 路径返回的文件校验和不匹配"
+	fi
 	for candidate in $(github_download_candidates "$url"); do
 		log_line "下载：尝试 $candidate"
 		if fetch_single_url "$candidate" "$tmp"; then
@@ -2122,7 +2170,7 @@ call_core() {
 		return 1
 	fi
 	workdir="$(resolve_state_dir)" || return 1
-	(cd / && LOCALCLASH_WORKDIR="$workdir" "$CORE" "$@") 2>>"$LOG"
+	(cd / && LOCALCLASH_UPDATE_PREFER_MIHOMO="${prefer_mihomo_update:-0}" LOCALCLASH_WORKDIR="$workdir" "$CORE" "$@") 2>>"$LOG"
 }
 
 call_takeover() {
@@ -3125,7 +3173,7 @@ component_update() {
 }
 
 one_click_update_state_dir() {
-	printf '/tmp/localclash-one-click-update.%s\n' "$$"
+	printf '/tmp/localclash-one-click-update.%s\n' "${1:-$$}"
 }
 
 one_click_update_write_state() {
@@ -3269,7 +3317,7 @@ one_click_update_resume() {
 }
 
 start_one_click_update() {
-	local result rc bg_pid payload
+	local result rc bg_pid payload task_id
 	clear_stale_lock
 	if [ -d "$LOCK_DIR" ]; then
 		printf '{"ok":true,"started":false,"running":true,"summary":"另一个 localClash 任务正在运行。"}\n'
@@ -3279,7 +3327,8 @@ start_one_click_update() {
 	rm -f "$TASK_STATUS" "$TASK_RESULT" "$TASK_INPUT" "$TASK_PID"
 	: > "$LOG"
 	write_versioned_payload "$payload" > "$TASK_INPUT"
-	write_task_running "一键更新任务正在运行。" "one_click_update"
+	task_id="one-click.$(now_epoch).$$"
+	write_task_running "一键更新任务正在运行。" "one_click_update" "$task_id"
 	log_line "一键更新：已加入后台任务队列"
 	(
 		result="$("$0" call one_click_update_run 2>>"$LOG")"
@@ -3294,7 +3343,7 @@ start_one_click_update() {
 	) >/dev/null 2>&1 &
 	bg_pid="$!"
 	write_task_pid "$bg_pid"
-	ok '"started":true,"running":true,"summary":"一键更新任务已启动。准备阶段不会停止当前运行时；只有最终切换运行时时可能短暂断网。"'
+	ok '"started":true,"running":true,"task_id":"'"$task_id"'","summary":"一键更新任务已启动。准备阶段不会停止当前运行时；只有最终切换运行时时可能短暂断网。"'
 }
 
 one_click_update_failure_reconcile() {
@@ -3437,6 +3486,7 @@ one_click_update_failure_result() {
 }
 
 one_click_update_run() {
+	local prefer_mihomo_update=0
 	local tmpdir payload snapshot version sync_default_policy runtime_was_running takeover_was_effective profile_mode luci_changed subscription_ready subscription_refresh_json policy_template_sync_json custom_sites_preservation custom_sites_before_fields custom_sites_after_fields mihomo_changed dashboard_changed runtime_recovered takeover_recovered mcp_healthy current_mode current_core software_checkpoint_json material_checkpoint_json
 	tmpdir="$(one_click_update_state_dir)"
 	if [ "${ONE_CLICK_UPDATE_RESUME:-0}" = "1" ]; then
@@ -3563,6 +3613,7 @@ one_click_update_run() {
 			rm -rf "$tmpdir"
 			return 1
 		fi
+		[ "$runtime_was_running" != true ] || prefer_mihomo_update=1
 		log_line "一键更新：准备阶段开始，当前运行时保持不动"
 		if ! run_with_heartbeat "一键更新：正在更新 LuCI 界面" "$tmpdir/luci.json" luci_update; then
 			log_line "一键更新：LuCI 更新失败"
@@ -3594,6 +3645,7 @@ one_click_update_run() {
 			return 1
 		fi
 	fi
+	[ "$runtime_was_running" != true ] || prefer_mihomo_update=1
 	one_click_update_continue "$tmpdir" "$sync_default_policy" "$runtime_was_running" "$takeover_was_effective" "$profile_mode"
 }
 
@@ -3687,7 +3739,9 @@ one_click_update_continue_execute() {
 		fi
 		set -- --stage-dir "$mihomo_stage_dir"
 	fi
-	if ! run_with_heartbeat "一键更新：正在更新 Mihomo 核心" "$tmpdir/mihomo.json" call_core component update mihomo "$@" --json; then
+	# Core bounds the whole component update and stalled transfers. A progressing
+	# archive may outlast the ordinary helper step; retain explicit operator limits.
+	if ! run_with_heartbeat_timeout "${LOCALCLASH_TASK_STEP_TIMEOUT:-0}" "一键更新：正在更新 Mihomo 核心" "$tmpdir/mihomo.json" call_core component update mihomo "$@" --json; then
 		# No Mihomo runtime switch has occurred. Do not test or restart the
 		# existing on-disk core, or enter takeover recovery after this failure.
 		mihomo_update_failed=true
@@ -3737,7 +3791,7 @@ one_click_update_continue_execute() {
 		return 1
 	}
 	if [ "$subscription_ready" = "true" ] && [ "$sync_default_policy" != "true" ]; then
-		if ! LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在刷新订阅" "$tmpdir/subscription-refresh.json" call_core subscription refresh --json; then
+		if ! LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在刷新订阅" "$tmpdir/subscription-refresh.json" call_core subscription refresh --json; then
 			log_line "一键更新：订阅刷新失败；运行时尚未切换"
 			cat "$tmpdir/subscription-refresh.json"
 			rm -rf "$tmpdir"
@@ -3801,7 +3855,7 @@ one_click_update_continue_execute() {
   "refresh_subscription": true
 }
 JSON
-		if ! LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在同步最新默认策略" "$tmpdir/policy-template-sync.json" call_core config apply-template --input "$tmpdir/template-sync.json" --json; then
+		if ! LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在同步最新默认策略" "$tmpdir/policy-template-sync.json" call_core config apply-template --input "$tmpdir/template-sync.json" --json; then
 			log_line "一键更新：默认策略同步失败"
 			cat "$tmpdir/policy-template-sync.json"
 			rm -rf "$tmpdir"
@@ -3831,6 +3885,8 @@ JSON
 		log_line "一键更新：未选择同步最新默认策略"
 	fi
 
+	# Older cores complete the subscription transaction without publishing intermediate progress.
+	printf '%s\n' validating > "$tmpdir/update-phase"
 	warning_text="$(jsonfilter -s "$subscription_refresh_json" -e '@.warnings[*]' 2>/dev/null || true)"
 	if [ -n "$warning_text" ]; then
 		warnings_json="$(jsonfilter -s "$subscription_refresh_json" -e '@.warnings')" || {
@@ -3851,7 +3907,11 @@ JSON
 	fi
 
 	if [ "$runtime_was_running" = "true" ] || [ "$subscription_ready" = "true" ]; then
-		if ! LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat "一键更新：正在验证最终 Mihomo 材料" "$tmpdir/config-test.json" call_core mihomo config-test --json; then
+		set --
+		if [ -s "$tmpdir/policy-template-sync.json" ] && [ -n "$(jsonfilter -i "$tmpdir/policy-template-sync.json" -e '@.status.validation.materials_sha256' 2>/dev/null)" ]; then
+			set -- --reuse-from "$tmpdir/policy-template-sync.json"
+		fi
+		if ! LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat "一键更新：正在验证最终 Mihomo 材料" "$tmpdir/config-test.json" call_core mihomo config-test "$@" --json; then
 			log_line "一键更新：最终 Mihomo 材料验证失败；运行时尚未切换"
 			cat "$tmpdir/config-test.json"
 			rm -rf "$tmpdir"
@@ -3865,6 +3925,7 @@ JSON
 		else
 			commit_strategy=hot_reload
 		fi
+		printf '%s\n' applying > "$tmpdir/update-phase"
 		if ! run_with_heartbeat "一键更新：正在批量提交已验证材料" "$tmpdir/batch-checkpoint.json" runtime_restart_continuity_run "$commit_strategy" "$takeover_was_effective" "$profile_mode" one_click_update_batch "$mihomo_candidate"; then
 			log_line "一键更新：批量材料提交失败"
 			cat "$tmpdir/batch-checkpoint.json"
@@ -5366,8 +5427,25 @@ bootstrap_logs() {
 }
 
 bootstrap_task_status() {
+	local owner dir phase
 	reconcile_task_status
 	if [ -f "$TASK_STATUS" ]; then
+		if [ -d "$LOCK_DIR" ] && [ "$(task_name)" = one_click_update ] && task_status_running; then
+			owner="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+			case "$owner" in
+				''|*[!0-9]*) ;;
+				*)
+					dir="$(one_click_update_state_dir "$owner")"
+					phase="$(cat "$dir/update-phase" 2>/dev/null)"
+					case "$phase" in
+						pools|validating|applying)
+							sed '/^{"ok":true,"running":true,.*"task":"one_click_update",/s/}$/,"update_phase":"'"$phase"'"}/' "$TASK_STATUS"
+							return 0
+							;;
+					esac
+					;;
+			esac
+		fi
 		cat "$TASK_STATUS"
 	else
 		printf '{"ok":true,"running":false,"done":false,"result":null}\n'
