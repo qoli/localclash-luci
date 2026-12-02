@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repository": "qoli/localClash",
-  "tag": "v0.138",
-  "manifest_url": "https://github.com/qoli/localClash/releases/download/v0.138/localclash-release-manifest.json",
-  "manifest_sha256": "8d37526d601b08ec3c62123d49a17a8f9aa682ca6b2c4074c411a2773c471fe3"
+  "tag": "v0.139",
+  "manifest_url": "https://github.com/qoli/localClash/releases/download/v0.139/localclash-release-manifest.json",
+  "manifest_sha256": "5c476be09520ccb9735287cff8fa35d82e0eb85fd6ad2f4c99a08de1eafd70e0"
 }
