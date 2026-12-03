@@ -417,7 +417,7 @@ async function waitForPoolTask(taskId, showProgress, taskName) {
 	}
 }
 
-function renderPoolCapability(capability, task, refreshSchedule) {
+function renderPoolCapability(capability, task, refreshSchedule, scheduleInfo) {
 	var available = poolCapabilityAvailable(capability);
 	var confirmedEnabled = !!available && capability.status.enabled;
 	var toggle = E('input', {
@@ -483,7 +483,7 @@ function renderPoolCapability(capability, task, refreshSchedule) {
 
 	return E('div', { 'class': 'cbi-section localclash-section' }, [
 		E('h3', {}, [ _('线路池') ]),
-		E('p', { 'id': 'localclash-pool-capability-help' }, [ _('启用时，路由器会在后台为「⚡ 自动选择」、「ChatGPT 美國優先」和「ChatGPT 台灣優先」进行首次线路筛选。完成后自动应用，可以离开本页。关闭后，「自动选择」使用全部可选订阅线路，服务资格专用组暂停。') ]),
+		E('p', { 'id': 'localclash-pool-capability-help' }, [ scheduleInfo && scheduleInfo.communication_test_protocol >= 1 ? _('启用时，为 ChatGPT 地区优先组和 SMTP 支持出口执行专用通信测试，完成后自动应用，可以离开本页。「自动选择」始终由 Mihomo 从全部可选订阅出口中选路。关闭后，服务资格专用组暂停。') : _('启用时，路由器会在后台为「⚡ 自动选择」、「ChatGPT 美國優先」和「ChatGPT 台灣優先」进行首次线路筛选。完成后自动应用，可以离开本页。关闭后，「自动选择」使用全部可选订阅线路，服务资格专用组暂停。') ]),
 		E('label', { 'class': 'localclash-pool-switch', 'for': toggle.id }, [
 			toggle,
 			E('span', { 'class': 'localclash-pool-switch-track', 'aria-hidden': 'true' }),
@@ -598,7 +598,7 @@ function renderPoolSchedule(result, capability, task) {
 		E('label', { 'class': 'localclash-schedule-enabled', 'for': enhancedFilter.id }, [
 			enhancedFilter, E('span', {}, [ _('篩選增強') ])
 		]),
-		E('p', {}, [ result && result.smtp_pool ? _('增强筛选会检查 Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性。') : _('保存订阅时使用基础筛选。启用后，自动池定时重筛会追加 SMTP STARTTLS、Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性检查。') ]),
+		E('p', { 'id': 'localclash-pool-enhanced-help' }, [ result && result.communication_test_protocol >= 1 ? _('增强筛选要求 ChatGPT 支持地区及完整的 SSE、WebSocket 通信。每轮先重新测试历史合格出口，再补充其他候选；交付的每条线路都须本轮通过测试。默认每项测试总额为 15 分钟，更新周期另行计算。') : result && result.smtp_pool ? _('增强筛选会检查 Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性。') : _('保存订阅时使用基础筛选。启用后，自动池定时重筛会追加 SMTP STARTTLS、Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性检查。') ]),
 		result && result.smtp_pool ? E('p', {}, [ _('默认模板中的「📧 SMTP」用于 smtp.gmail.com 的 TCP 587 连接。启用线路池后可选择「📮 SMTP 支持出口」，优先使用通过 STARTTLS 检查的线路。') ]) : null,
 		result && result.youtube_bulk === true ? E('p', {}, [ _('启用增强筛选后，YouTube 可选择「📦 大流量优选」。优先使用连续下载稳定的节点，合格数量不足时保留候补出口。具体保底策略由已安装的 Core 版本决定。每个完整测试下载 6 MiB 视频。') ]) : null,
 		result && result.enhanced_chatgpt_streaming === true ? E('p', {}, [ _('「ChatGPT 美國優先」与「ChatGPT 台灣優先」分别使用各自的地区优先策略。定时重筛也会通过公开测试服务检查 SSE 和 WebSocket。每次重筛最多检测三轮，至少两轮的两项检查都完成后入池。') ]) : null,
@@ -728,7 +728,7 @@ return view.extend({
 						})
 					])
 				]),
-				renderPoolCapability(data[2], data[3], poolSchedule.refresh),
+				renderPoolCapability(data[2], data[3], poolSchedule.refresh, data[1]),
 				poolSchedule.section
 			]);
 	}

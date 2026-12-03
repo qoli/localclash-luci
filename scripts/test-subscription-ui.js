@@ -79,6 +79,11 @@ function subscriptionHarness() {
 }
 
 async function testSubscriptionActions() {
+	const protocol = subscriptionHarness();
+	protocol.view.render([{}, { ok: true, communication_test_protocol: 1, smtp_pool: true, schedule: {} }, { ok: true, status: { enabled: true } }, {}]);
+	assert.match(protocol.byID.get('localclash-pool-capability-help').textContent, /Mihomo 从全部可选订阅出口中选路/);
+	assert.match(protocol.byID.get('localclash-pool-enhanced-help').textContent, /重新测试历史合格出口/);
+	assert.doesNotMatch(protocol.byID.get('localclash-pool-enhanced-help').textContent, /Ubuntu|TMDB/);
 	const harness = subscriptionHarness();
 	const { calls, byID, buttons, view } = harness;
 	view.render([{ ok: true, schedule: { enabled: false, update_hour: 7 } }, {}, {}]);
