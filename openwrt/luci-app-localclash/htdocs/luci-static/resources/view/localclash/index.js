@@ -13,6 +13,12 @@ var callStatus = rpc.declare({
 });
 
 var dashboardURL = null;
+var callRewardPolicyGet = rpc.declare({
+	object: 'localclash', method: 'reward_policy_get', expect: { '': {} }
+});
+var callRewardPolicySet = rpc.declare({
+	object: 'localclash', method: 'reward_policy_set', params: [ 'applied' ], expect: { '': {} }
+});
 var callLogStorageGet = rpc.declare({
 	object: 'localclash', method: 'log_storage_get', expect: { '': {} }
 });
@@ -986,6 +992,53 @@ function bootRestoreSummary(bootRestore) {
 	return _('未启用');
 }
 
+function rewardPolicyControls() {
+	var status = E('p', { 'class': 'localclash-muted', 'role': 'status' }, [ _('正在读取 Smart 加分设置…') ]);
+	var checkbox = E('input', {
+		'type': 'checkbox', 'id': 'localclash-smart-reward-policy', 'disabled': true,
+		'change': function() {
+			var requested = checkbox.checked;
+			checkbox.disabled = true;
+			status.textContent = _('正在保存…');
+			callRewardPolicySet(requested).then(function(result) {
+				if (!result || !result.ok || !result.policy || result.policy.configured !== requested)
+					throw new Error(result && result.message || _('保存设置失败。'));
+				show(result);
+			}).catch(function(err) { load(err.message); });
+		}
+	});
+	function show(result) {
+		if (!result || !result.ok || !result.policy || typeof result.policy.configured !== 'boolean')
+			throw new Error(result && result.message || _('无法读取 Smart 加分设置。'));
+		var p = result.policy;
+		checkbox.checked = p.configured;
+		checkbox.disabled = false;
+		if (p.runtime === 'unsupported')
+			status.textContent = _('当前 Mihomo 不支持此开关，请更新 Mihomo Smart。');
+		else if (p.runtime === 'controller_error')
+			status.textContent = _('控制器返回错误，当前生效状态未知。');
+		else if (p.applied == null)
+			status.textContent = _('控制器不可用，支持此开关的 Mihomo Smart 将在启动时读取设置。');
+		else if (p.applied !== p.configured)
+			status.textContent = _('已保存，但当前核心状态与设置不一致。');
+		else if (!p.applied)
+			status.textContent = _('核心已停用外部加分和轮试，继续采集带宽。');
+		else
+			status.textContent = p.snapshot_revision ? _('核心已启用，快照版本 %s。').format(p.snapshot_revision) : _('核心已启用，等待首份权重快照。');
+	}
+	function load(message) {
+		return callRewardPolicyGet().then(function(result) {
+			show(result);
+			if (message) status.textContent = message + ' ' + status.textContent;
+		}).catch(function(err) { checkbox.disabled = true; status.textContent = (message ? message + ' ' : '') + err.message; });
+	}
+	load();
+	return E('div', {}, [
+		E('label', { 'for': 'localclash-smart-reward-policy' }, [ checkbox, ' ', _('使用外部带宽权重选择新连接的出口') ]),
+		status
+	]);
+}
+
 function logStorageControls() {
 	var status = E('p', { 'class': 'localclash-muted', 'role': 'status' }, [ _('正在读取日志保存设置…') ]);
 	var checkbox = E('input', {
@@ -1078,6 +1131,7 @@ return view.extend({
 				liveTaskButton(_('更新 Dashboard'), function() { return callComponentUpdateAsync('dashboard'); }),
 					liveTaskButton(_('检查 LuCI 更新'), callLuciUpdate, 'cbi-button-action')
 			])),
+			section(_('Smart 选路'), rewardPolicyControls()),
 			section(_('开发者日志'), logStorageControls()),
 			section(_('网络接管'), actionRow([
 				commandButton(_('应用接管'), callTakeoverApply, 'cbi-button-apply'),
