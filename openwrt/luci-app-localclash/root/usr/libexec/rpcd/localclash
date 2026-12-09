@@ -2169,7 +2169,7 @@ resolve_state_dir() {
 reward_policy_get() {
 	local result
 	result="$(call_core logs reward-policy --json)" || {
-		fail "reward_policy_read_failed" "无法读取 Smart 加分设置，请确认 Core 支持此开关。"
+		fail "reward_policy_read_failed" "无法通过 LocalClash 读取加分设置。"
 		return 1
 	}
 	ok '"policy":'"$result"
