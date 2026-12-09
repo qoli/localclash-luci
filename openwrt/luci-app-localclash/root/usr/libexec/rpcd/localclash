@@ -2166,6 +2166,42 @@ resolve_state_dir() {
 	printf '%s\n' "$workdir"
 }
 
+log_storage_get() {
+	local result
+	result="$(call_core logs storage --json)" || {
+		fail_with_details "log_storage_read_failed" "无法读取日志保存设置，请使用支持容量管理的 Core。" '"output":"'"$(json_escape "$result")"'"'
+		return 1
+	}
+	[ "$(printf '%s' "$result" | jsonfilter -e '@.schema_version' 2>/dev/null)" = 1 ] || {
+		fail "log_storage_unsupported" "Core 不支持当前日志保存设置。"
+		return 1
+	}
+	ok '"storage":'"$result"
+}
+
+log_storage_set() {
+	local enabled result actual
+	enabled="$(jsonfilter -e '@.developer_raw' 2>/dev/null)"
+	case "$enabled" in
+		true|false) ;;
+		*) fail "log_storage_invalid" "developer_raw 必须为布尔值。"; return 1 ;;
+	esac
+	result="$(call_core logs storage --developer-raw "$enabled" --json)" || {
+		fail_with_details "log_storage_write_failed" "日志保存设置未能保存。" '"output":"'"$(json_escape "$result")"'"'
+		return 1
+	}
+	result="$(call_core logs storage --json)" || {
+		fail "log_storage_readback_failed" "设置操作后无法读回日志保存设置。"
+		return 1
+	}
+	actual="$(printf '%s' "$result" | jsonfilter -e '@.developer_raw' 2>/dev/null)"
+	[ "$actual" = "$enabled" ] || {
+		fail "log_storage_readback_mismatch" "日志保存设置读回结果不一致。"
+		return 1
+	}
+	ok '"summary":"日志设置已保存，采集器将在下一轮应用；未运行时在下次启动应用。","storage":'"$result"
+}
+
 call_core() {
 	local workdir
 	if ! core_installed; then
@@ -6373,6 +6409,8 @@ case "$method" in
 {
 	  "status": {},
 	  "dashboard_config": {},
+	  "log_storage_get": {},
+	  "log_storage_set": { "developer_raw": false },
 	  "subscription_get": {},
 	  "subscription_set": { "uris": [] },
 	  "subscription_setup": { "uris": [] },
@@ -6434,6 +6472,8 @@ JSON
 		;;
 	status) status ;;
 	dashboard_config) dashboard_config ;;
+	log_storage_get) log_storage_get ;;
+	log_storage_set) with_lock log_storage_set ;;
 	subscription_get) subscription_get ;;
 	subscription_set) subscription_set ;;
 	subscription_setup) with_lock subscription_setup ;;
