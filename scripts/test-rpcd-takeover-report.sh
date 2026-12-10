@@ -187,6 +187,7 @@ SH
 	require_tools() { :; }
 	read_runtime_facts() {
 		PROFILE_MODE=router RUNTIME_RUNNING="$probe_runtime" CONTROLLER_READY="$probe_runtime" IPV6=true
+		CORE_SWITCH_PENDING=false
 		CONFIG_SHA256=test DNS_PORT=7874 DNS_PORT_JSON=7874 REDIR_PORT_JSON=7892 TPROXY_PORT_JSON=7895 TUN_DEVICE=utun
 	}
 	observe_rules() {

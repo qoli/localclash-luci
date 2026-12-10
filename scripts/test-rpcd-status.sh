@@ -65,7 +65,7 @@ for expression in expressions:
         print(f"export {name}={serialized}; ", end="")
     else:
         for value in values:
-            print(json.dumps(value) if isinstance(value, bool) else value)
+            print(json.dumps(value) if isinstance(value, (bool, dict, list)) else value)
 sys.exit(rc)
 PY
 }
@@ -81,7 +81,7 @@ call_core_product_status() {
 			local running=true
 			if [ "$MOCK_CORE_MODE" = numeric_boolean ]; then running=1; fi
 			cat <<JSON
-{"ok":true,"status":{"components":{"base_assets":{"installed":true,"path":"${STATE_DIR}","missing":["cache","provider with spaces"],"default_template":"${STATE_DIR}/policy-templates/localclash-default.json","rule_source_dir":"${STATE_DIR}/owner's rules","default_patch_count":12,"default_patches_installed":true},"mihomo":{"installed":true},"dashboard":{"installed":true}},"config":{"runtime_profile":{"path":"${STATE_DIR}/localclash-runtime.json","exists":true,"mode":"router","core":"smart","core_path":"bin/linux-arm64/lc-mihomo-smart","runtime_source":"file","user_profile_path":"${STATE_DIR}/localclash-user.json","user_profile_exists":false}},"subscription":{"configured":true,"merged":{"exists":true}},"runtime":{"running":$running}}}
+{"ok":true,"status":{"components":{"base_assets":{"installed":true,"path":"${STATE_DIR}","missing":["cache","provider with spaces"],"default_template":"${STATE_DIR}/policy-templates/localclash-default.json","rule_source_dir":"${STATE_DIR}/owner's rules","default_patch_count":12,"default_patches_installed":true},"mihomo":{"installed":true},"dashboard":{"installed":true}},"config":{"runtime_profile":{"path":"${STATE_DIR}/localclash-runtime.json","exists":true,"mode":"router","core":"smart","core_path":"bin/linux-arm64/lc-mihomo-smart","runtime_source":"file","user_profile_path":"${STATE_DIR}/localclash-user.json","user_profile_exists":false}},"subscription":{"configured":true,"merged":{"exists":true}},"runtime":{"running":$running,"selected_core":"smart","running_core":"meta","core_switch_pending":true}}}
 JSON
 			;;
 		crash)
@@ -134,9 +134,12 @@ assert value["core"]["version"] == ""
 assert value["runtime_profile"]["core"] == "smart"
 assert value["status"]["components"]["mihomo"]["installed"] is True
 assert value["status"]["subscription"]["configured"] is True
-assert value["status"]["runtime"]["running"] is True' <<<"${result}" || fail_test "valid Core status was mapped incorrectly: ${result}"
+assert value["status"]["runtime"]["running"] is True
+assert value["status"]["runtime"]["core_switch_pending"] is True
+assert value["status"]["runtime"]["selected_core"] == "smart"
+assert value["status"]["runtime"]["running_core"] == "meta"' <<<"${result}" || fail_test "valid Core status was mapped incorrectly: ${result}"
 [ "$(wc -l < "${tmp_dir}/core-status-calls")" -eq 1 ] || fail_test "status must call the Core exactly once"
-[ "$(wc -l < "${tmp_dir}/status-jsonfilter-calls")" -eq 2 ] || fail_test "status must extract Core flags and optional fields in two passes"
+[ "$(wc -l < "${tmp_dir}/status-jsonfilter-calls")" -eq 3 ] || fail_test "status must preserve the runtime object alongside flags and profile fields"
 
 MOCK_CORE_MODE=crash
 if result="$(status)"; then

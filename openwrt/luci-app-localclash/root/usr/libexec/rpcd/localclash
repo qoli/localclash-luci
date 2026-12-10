@@ -2392,7 +2392,7 @@ runtime_continuity_core_error_details() {
 }
 
 runtime_restart_continuity_run() {
-	local strategy expected_effective expected_profile source staged_core tmpdir before_effective before_runtime before_profile restart_ok runtime_after apply_ok post_effective post_runtime post_profile summary transition rc details
+	local strategy expected_effective expected_profile source staged_core tmpdir before_effective before_runtime before_profile restart_ok runtime_after apply_ok post_effective post_runtime post_profile summary transition rc details core_switch_pending
 	strategy="$1"
 	expected_effective="$2"
 	expected_profile="$3"
@@ -2473,6 +2473,21 @@ runtime_restart_continuity_run() {
 		return 1
 	fi
 
+	core_switch_pending="$(jsonfilter -i "$tmpdir/before.json" -e '@.status.core_switch_pending' 2>/dev/null || true)"
+	if [ "$core_switch_pending" = true ]; then
+		if [ "$strategy" != process_restart ]; then
+			runtime_continuity_fail "core_switch_requires_process_restart" "已选核心与运行核心不同，请执行进程重启以应用所选核心。" "preflight_status" false false '{}'
+			rm -rf "$tmpdir"
+			return 1
+		fi
+		log_line "核心切换：正在按已选核心生成配置"
+		if ! call_core config render --json > "$tmpdir/render.json"; then
+			details="$(runtime_continuity_core_error_details "$tmpdir/render.json")"
+			runtime_continuity_fail "core_switch_render_failed" "所选核心的配置生成失败，原运行时未停止。" "config_render" false false "$details"
+			rm -rf "$tmpdir"
+			return 1
+		fi
+	fi
 	log_line "运行时重启：正在重启 Mihomo 并等待就绪"
 	if LOCALCLASH_STAGED_MIHOMO="$staged_core" call_core runtime restart --strategy "$strategy" --json > "$tmpdir/runtime.json"; then
 		rc=0
@@ -2510,6 +2525,12 @@ runtime_restart_continuity_run() {
 	runtime_after="$(jsonfilter -i "$tmpdir/runtime-after.json" -e '@.status.running' 2>/dev/null || true)"
 	if [ "$runtime_after" != "true" ]; then
 		runtime_continuity_fail "runtime_not_running_after_restart" "运行时重启命令已完成，但进程没有保持运行。" "runtime_verify" true true '"runtime_running":"'"$(json_escape "$runtime_after")"'"'
+		rm -rf "$tmpdir"
+		return 1
+	fi
+
+	if [ "$(jsonfilter -i "$tmpdir/runtime-after.json" -e '@.status.core_switch_pending' 2>/dev/null || true)" = true ]; then
+		runtime_continuity_fail "core_switch_not_applied" "运行时已重启，但仍未运行所选核心。" "runtime_verify" true true '{}'
 		rm -rf "$tmpdir"
 		return 1
 	fi
@@ -3198,7 +3219,8 @@ service_start() {
 
 status() {
 	local core_ok mihomo_ok dashboard_ok subscription_ok runtime_ok summary runtime_profile base_assets boot_restore luci_package
-	local snapshot snapshot_error snapshot_rc snapshot_ok snapshot_flags snapshot_fields extra error_excerpt
+	local snapshot snapshot_error snapshot_rc snapshot_ok snapshot_flags snapshot_fields extra error_excerpt runtime_json
+	runtime_json='{"running":false}'
 	local core_version="" base_assets_ok base_assets_path="$STATE_DIR" base_assets_missing="" base_assets_policy="" base_assets_template=""
 	local base_assets_rule_source_dir="" base_assets_patch_count=0 base_assets_patches_ok=false
 	local runtime_profile_path="" runtime_profile_exists runtime_profile_mode="" runtime_profile_core="" runtime_profile_core_path=""
@@ -3275,6 +3297,7 @@ EOF
 			-e 'runtime_profile_source=@.status.config.runtime_profile.runtime_source' \
 			-e 'user_profile_path=@.status.config.runtime_profile.user_profile_path' 2>/dev/null)" || true
 		eval "$snapshot_fields"
+		runtime_json="$(jsonfilter -i "$snapshot" -e '@.status.runtime' 2>/dev/null)"
 
 		case "$base_assets_patch_count" in ''|*[!0-9]*) base_assets_patch_count=0 ;; esac
 		case "$base_assets_patches_ok" in 1|true) base_assets_patches_ok=true ;; *) base_assets_patches_ok=false ;; esac
@@ -3296,7 +3319,7 @@ EOF
 	fi
 	boot_restore="$(boot_restore_json)"
 	luci_package="$(luci_package_json)"
-	summary='"components":{"mihomo":{"installed":'"$mihomo_ok"'},"dashboard":{"installed":'"$dashboard_ok"'}},"subscription":{"configured":'"$subscription_ok"'},"runtime":{"running":'"$runtime_ok"'}'
+	summary='"components":{"mihomo":{"installed":'"$mihomo_ok"'},"dashboard":{"installed":'"$dashboard_ok"'}},"subscription":{"configured":'"$subscription_ok"'},"runtime":'"$runtime_json"
 	printf '{"ok":true,"core":{"installed":%s,"path":"%s","version":"%s"},%s,%s,%s,%s,"mcp_service":{%s},"status":{"ok":true,"changed":false,"summary":"localClash LuCI 状态摘要。",%s,"status":{%s}}}\n' "$core_ok" "$CORE" "$(json_escape "$core_version")" "$base_assets" "$runtime_profile" "$boot_restore" "$luci_package" "$(service_body)" "$summary" "$summary"
 }
 

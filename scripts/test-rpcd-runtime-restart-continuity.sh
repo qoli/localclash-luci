@@ -37,6 +37,7 @@ case "$expr" in
 	@.status.effective) json_bool effective ;;
 	@.status.runtime_running) json_bool runtime_running ;;
 	@.status.running) json_bool running ;;
+	@.status.core_switch_pending) json_bool core_switch_pending ;;
 	@.status.profile_mode)
 		printf '%s\n' "$content" | sed -n 's/.*"profile_mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 		;;
@@ -93,6 +94,9 @@ reset_case() {
 	MOCK_RUNTIME_STATUS_RC=0
 	MOCK_APPLY_RC=0
 	MOCK_POST_STATUS_RC=0
+	MOCK_CORE_SWITCH_PENDING=false
+	MOCK_CORE_SWITCH_AFTER=false
+	MOCK_RENDER_RC=0
 	status_calls=0
 }
 
@@ -105,7 +109,7 @@ takeover_status_json() {
 	if [ "$effective" = "missing" ]; then
 		printf '{"ok":true,"status":{"runtime_running":%s,"profile_mode":"%s"}}\n' "$runtime" "$profile"
 	else
-		printf '{"ok":true,"status":{"effective":%s,"runtime_running":%s,"profile_mode":"%s"}}\n' "$effective" "$runtime" "$profile"
+		printf '{"ok":true,"status":{"effective":%s,"runtime_running":%s,"profile_mode":"%s","core_switch_pending":%s}}\n' "$effective" "$runtime" "$profile" "$MOCK_CORE_SWITCH_PENDING"
 	fi
 }
 
@@ -135,12 +139,19 @@ call_core() {
 			fi
 			printf '{"ok":true,"changed":true,"summary":"runtime restarted"}\n'
 			;;
+		"config render --json")
+			if [ "$MOCK_RENDER_RC" -ne 0 ]; then
+				printf '{"ok":false,"code":"mock_render_failed","message":"render failed"}\n'
+				return "$MOCK_RENDER_RC"
+			fi
+			printf '{"ok":true,"changed":true}\n'
+			;;
 		"runtime status --json")
 			if [ "$MOCK_RUNTIME_STATUS_RC" -ne 0 ]; then
 				printf '{"ok":false,"code":"mock_runtime_status_failed","message":"runtime status failed"}\n'
 				return "$MOCK_RUNTIME_STATUS_RC"
 			fi
-			printf '{"ok":true,"status":{"running":%s}}\n' "$MOCK_RUNTIME_AFTER"
+			printf '{"ok":true,"status":{"running":%s,"core_switch_pending":%s}}\n' "$MOCK_RUNTIME_AFTER" "$MOCK_CORE_SWITCH_AFTER"
 			;;
 		"takeover apply --json")
 			if [ "$MOCK_APPLY_RC" -ne 0 ]; then
@@ -278,6 +289,32 @@ capture_restart
 assert_json "$result"
 [ "$result_rc" -ne 0 ] || fail_test "postflight takeover mismatch returned success"
 printf '%s\n' "$result" | grep -q '"code":"runtime_restart_postcondition_failed"' || fail_test "postflight mismatch code missing: $result"
+
+reset_case
+MOCK_CORE_SWITCH_PENDING=true
+capture_restart
+[ "$result_rc" -eq 0 ] || fail_test "pending core could not be activated: $result"
+python3 - "${tmp_dir}/trace" <<'PY'
+import pathlib, sys
+calls = pathlib.Path(sys.argv[1]).read_text().splitlines()
+assert calls.index('call_core config render --json') < calls.index('call_core runtime restart --strategy process_restart --json'), calls
+assert 'call_takeover apply --json' in calls, calls
+PY
+
+reset_case
+MOCK_CORE_SWITCH_PENDING=true
+MOCK_RENDER_RC=1
+capture_restart
+[ "$result_rc" -ne 0 ] || fail_test "failed selected-core render returned success"
+printf '%s' "$result" | grep -q 'core_switch_render_failed' || fail_test "render failure was hidden"
+grep -q 'runtime restart' "${tmp_dir}/trace" && fail_test "old runtime was restarted after failed render"
+
+reset_case
+MOCK_CORE_SWITCH_PENDING=true
+MOCK_CORE_SWITCH_AFTER=true
+capture_restart
+[ "$result_rc" -ne 0 ] || fail_test "unapplied core switch returned success"
+printf '%s' "$result" | grep -q 'core_switch_not_applied' || fail_test "unapplied selection was hidden"
 
 grep -q 'runtime_restart) start_runtime_restart' "$helper" || fail_test "public runtime_restart dispatch is not asynchronous"
 

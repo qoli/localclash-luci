@@ -1152,7 +1152,9 @@ function classify(data, takeover, task) {
 
 	return {
 		id: 'running',
-		title: _('运行中'),
+		coreSwitchPending: status.runtime.core_switch_pending === true,
+		title: status.runtime.core_switch_pending === true ? _('运行中 · 核心待切换') : _('运行中'),
+		coreMessage: status.runtime.core_switch_pending === true ? formatText(_('当前运行 %s，已选择 %s。应用所选核心将重启运行时并恢复原有网络接管。'), status.runtime.running_core === 'smart' ? 'Smart' : 'Meta', status.runtime.selected_core === 'smart' ? 'Smart' : 'Meta') : null,
 		message: formatText(_('localClash 运行时正在运行。网络接管：%s'), takeoverState(takeover))
 	};
 }
@@ -1161,7 +1163,7 @@ function stateTone(state, takeover, warning) {
 	if (!state)
 		return 'neutral';
 	if (state.id === 'running')
-		return warning ? 'warning' : takeoverTone(takeover);
+		return warning || state.coreSwitchPending ? 'warning' : takeoverTone(takeover);
 	if (state.id === 'status_failed')
 		return 'danger';
 	if (state.id === 'task_running' || state.id === 'loading')
@@ -1187,7 +1189,7 @@ function statePanelActions(state) {
 
 	if (state.id === 'running')
 		return (dashboardURL ? [ dashboardLink('cbi-button-apply') ] : []).concat([
-			liveTaskButton(_('重启'), callRuntimeRestart, null, { cancellable: false }),
+			liveTaskButton(state.coreSwitchPending ? _('应用所选核心') : _('重启'), callRuntimeRestart, null, { cancellable: false }),
 			runtimeStopButton()
 		]);
 
@@ -1227,6 +1229,8 @@ function statePanel(state, takeover) {
 	}
 
 	copy = [ statusBadge(title, tone), message ];
+	if (state && state.coreMessage)
+		copy.push(E('p', { 'class': 'localclash-state-message' }, [ state.coreMessage ]));
 	if (warning)
 		copy.push(E('p', { 'class': 'localclash-state-message', 'role': 'status' }, [ warning ]));
 	children = [ E('div', { 'class': 'localclash-state-copy' }, copy) ];
@@ -1257,7 +1261,7 @@ function mihomoSummary(data, status, warning) {
 	var core = data.core || {};
 
 	if (runtimeRunning(status))
-		return warning ? _('运行中 · 不稳定') : _('运行中');
+		return status.runtime.core_switch_pending === true ? _('运行中 · 核心待切换') : (warning ? _('运行中 · 不稳定') : _('运行中'));
 	if (!core.installed)
 		return _('缺失');
 	if (componentInstalled(status, [ 'mihomo' ]))
@@ -1519,7 +1523,7 @@ function runtimeStopButton() {
 function runtimeActions(state) {
 	if (state && state.id === 'running')
 		return [
-			liveTaskButton(_('重启'), callRuntimeRestart, 'cbi-button-apply', { cancellable: false }),
+			liveTaskButton(state.coreSwitchPending ? _('应用所选核心') : _('重启'), callRuntimeRestart, 'cbi-button-apply', { cancellable: false }),
 			runtimeStopButton()
 		];
 	if (state && state.id === 'runtime_stopped')

@@ -202,7 +202,7 @@ async function testView(view) {
 	assert.strictEqual(test.modal().statusLine.textContent, '任务失败：暂无任务记录。');
 
 	// Check the actual page wiring in addition to exercising the shared functions.
-	const restartBindings = test.source.split('\n').filter(line => line.includes("(_('重启'), callRuntimeRestart"));
+	const restartBindings = test.source.split('\n').filter(line => line.includes('callRuntimeRestart,') && line.includes('liveTaskButton('));
 	assert.strictEqual(restartBindings.length, view === 'overview' ? 2 : 1);
 	for (const binding of restartBindings) {
 		assert(binding.includes('liveTaskButton('), view + ': restart still uses synchronous commandButton');

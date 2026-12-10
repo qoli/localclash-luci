@@ -51,6 +51,10 @@ read_runtime_facts() {
 		return 1
 	}
 	PROFILE_MODE="$(printf '%s\n' "$FACTS_JSON" | jsonfilter -e '@.status.profile_mode' 2>/dev/null || true)"
+	CORE_SWITCH_PENDING="$(printf '%s\n' "$FACTS_JSON" | jsonfilter -e '@.status.core_switch_pending' 2>/dev/null || true)"
+	# Additive Core v1 facts: older releases have no pending-selection field.
+	[ -n "$CORE_SWITCH_PENDING" ] || CORE_SWITCH_PENDING=false
+	case "$CORE_SWITCH_PENDING" in true|false) ;; *) fail "runtime_facts_invalid" "Core 运行时事实中的核心切换状态无效。" '{}'; return 1 ;; esac
 	RUNTIME_RUNNING="$(printf '%s\n' "$FACTS_JSON" | jsonfilter -e '@.status.runtime_running' 2>/dev/null || true)"
 	CONTROLLER_READY="$(printf '%s\n' "$FACTS_JSON" | jsonfilter -e '@.status.controller_ready' 2>/dev/null || true)"
 	DNS_PORT="$(printf '%s\n' "$FACTS_JSON" | jsonfilter -e '@.status.dns_port' 2>/dev/null || true)"
@@ -186,8 +190,8 @@ status_json() {
 	if [ "${1:-}" = --probe-dns ] && [ "$RUNTIME_RUNNING" = true ] && [ "$DNS_LEASE_ACTIVE" = true ] && [ -n "$DNS_PORT" ]; then
 		dns_probe_field=',"probe":'"$(dns_probe_json)"
 	fi
-	printf '{"ok":true,"changed":false,"summary":"OpenWrt takeover status read.","status":{"schema_version":1,"profile_mode":"%s","runtime_running":%s,"controller_ready":%s,"effective":%s,"state_owned":%s,"config_sha256":"%s","dns_port":%s,"redir_port":%s,"tproxy_port":%s,"tun_device":"%s","ipv6":%s,"dns":{"mode":"ingress_deadman","fallback":"dnsmasq","path":"%s","lease_active":%s,"guard_basis":"runtime_lifecycle","guard_result":"%s","guard_reason":"%s","guard_updated_at_epoch":%s%s},"checks":{"fw4_available":%s,"nft_available":%s,"fw4_table":%s,"fw4_base_chains":%s,"tun_interface":%s,"fwmark_route_v4":%s,"nft_chains":%s,"tcp_redirect":%s,"udp_tun_mark":%s,"dns_hijack":%s,"local_dns_bypass":%s,"dns_active_sets":%s,"dns_ingress_redirect":%s,"dns_local_redirect":%s}},"changes":[],"warnings":[],"next_actions":[]}\n' \
-		"$(json_escape "$PROFILE_MODE")" "$RUNTIME_RUNNING" "$CONTROLLER_READY" "$EFFECTIVE" "$STATE_OWNED" \
+	printf '{"ok":true,"changed":false,"summary":"OpenWrt takeover status read.","status":{"schema_version":1,"profile_mode":"%s","runtime_running":%s,"controller_ready":%s,"effective":%s,"state_owned":%s,"core_switch_pending":%s,"config_sha256":"%s","dns_port":%s,"redir_port":%s,"tproxy_port":%s,"tun_device":"%s","ipv6":%s,"dns":{"mode":"ingress_deadman","fallback":"dnsmasq","path":"%s","lease_active":%s,"guard_basis":"runtime_lifecycle","guard_result":"%s","guard_reason":"%s","guard_updated_at_epoch":%s%s},"checks":{"fw4_available":%s,"nft_available":%s,"fw4_table":%s,"fw4_base_chains":%s,"tun_interface":%s,"fwmark_route_v4":%s,"nft_chains":%s,"tcp_redirect":%s,"udp_tun_mark":%s,"dns_hijack":%s,"local_dns_bypass":%s,"dns_active_sets":%s,"dns_ingress_redirect":%s,"dns_local_redirect":%s}},"changes":[],"warnings":[],"next_actions":[]}\n' \
+		"$(json_escape "$PROFILE_MODE")" "$RUNTIME_RUNNING" "$CONTROLLER_READY" "$EFFECTIVE" "$STATE_OWNED" "$CORE_SWITCH_PENDING" \
 		"$(json_escape "$CONFIG_SHA256")" "$DNS_PORT_JSON" "$REDIR_PORT_JSON" "$TPROXY_PORT_JSON" "$(json_escape "$TUN_DEVICE")" "$IPV6" "$DNS_PATH" "$DNS_LEASE_ACTIVE" "$(json_escape "$GUARD_RESULT")" "$(json_escape "$GUARD_REASON")" "$GUARD_UPDATED_JSON" "$dns_probe_field" \
 		"$FW4_AVAILABLE" "$NFT_AVAILABLE" "$FW4_TABLE" "$FW4_BASE_CHAINS" "$TUN_INTERFACE" "$FWMARK_ROUTE_V4" "$NFT_CHAINS" "$TCP_REDIRECT" "$UDP_TUN_MARK" "$DNS_HIJACK" "$LOCAL_DNS_BYPASS" "$DNS_ACTIVE_SETS" "$DNS_INGRESS_REDIRECT" "$DNS_LOCAL_REDIRECT"
 }
