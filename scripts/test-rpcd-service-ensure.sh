@@ -49,12 +49,22 @@ chmod +x "$CORE"
 STATE_DIR="${tmp_dir}/state with spaces"
 service_ensure >/dev/null
 collector_command=()
+collector_respawn=()
+mcp_respawn=()
 current_instance=""
 procd_open_instance() { current_instance="$1"; }
 procd_set_param() {
 	if [ "$current_instance" = log_collector ] && [ "$1" = command ]; then
 		shift
 		collector_command=("$@")
+	fi
+	if [ "$1" = respawn ]; then
+		shift
+		if [ "$current_instance" = log_collector ]; then
+			collector_respawn=("$@")
+		elif [ "$current_instance" = mcp ]; then
+			mcp_respawn=("$@")
+		fi
 	fi
 }
 procd_close_instance() { :; }
@@ -64,6 +74,8 @@ HELPER="${tmp_dir}/absent-helper"
 DNS_GUARD="${tmp_dir}/absent-guard"
 start_service
 [ "${#collector_command[@]}" -gt 0 ] || fail_test "collector procd instance missing"
+[ "${collector_respawn[*]}" = '3600 5 0' ] || fail_test "collector must keep restarting after repeated I/O exits"
+[ "${#mcp_respawn[@]}" -eq 0 ] || fail_test "collector recovery changed MCP supervision"
 "${collector_command[@]}"
 python3 - "$COLLECTOR_TRACE" "$STATE_DIR" <<'PY'
 import pathlib, sys
