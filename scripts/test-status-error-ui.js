@@ -93,6 +93,7 @@ async function testMcpHelpDisclosure() {
 		section: (title, body) => body,
 		replaceContent: (id, content) => replacements.push({ id, content }),
 		formatText: (format, value) => format.replace('%s', value),
+		logDownload: { controls: () => ({}) },
 		takeoverIssueReportBody: () => ({}),
 		mcpGuidanceBody: help => help.text,
 		callMcpHelp: () => {
@@ -101,7 +102,8 @@ async function testMcpHelpDisclosure() {
 		}
 	});
 	vm.runInContext(functionSource(overviewSource, 'supportAndDiagnostics'), helpContext);
-	const disclosure = helpContext.supportAndDiagnostics().children[0];
+	const disclosure = helpContext.supportAndDiagnostics().children.find(child => typeof child.attrs.toggle === 'function');
+	assert(disclosure, 'MCP help disclosure is missing');
 	const toggle = open => disclosure.attrs.toggle({ currentTarget: { open } });
 
 	toggle(false);
