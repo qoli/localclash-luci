@@ -2362,7 +2362,15 @@ runtime_stop() {
 }
 
 runtime_start() {
-	call_core runtime start --json
+	local rendered rc
+	log_line "运行时启动：正在按已选核心生成配置"
+	if rendered="$(call_core config render --json)"; then
+		call_core runtime start --json
+	else
+		rc=$?
+		printf '%s\n' "$rendered"
+		return "$rc"
+	fi
 }
 
 runtime_continuity_fail() {
@@ -5877,7 +5885,7 @@ runtime_start_takeover_run() {
 	}
 
 	log_line "运行时接管：正在启动运行时"
-	if run_with_heartbeat "运行时接管：正在启动运行时" "$tmpdir/runtime.json" call_core runtime start --json; then
+	if run_with_heartbeat "运行时接管：正在启动运行时" "$tmpdir/runtime.json" runtime_start; then
 		rc=0
 	else
 		rc=$?

@@ -98,6 +98,7 @@ sleep() {
 call_core() {
 	trace "call_core $*"
 	case "$*" in
+		"config render --json") printf '{"ok":true,"changed":true}\n' ;;
 		"runtime start --json")
 			printf '{"ok":true,"changed":true,"summary":"runtime started"}\n'
 			;;

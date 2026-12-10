@@ -65,7 +65,15 @@ luci_package_json() { printf '"luci_package":{"installed":true,"version":"test-c
 sleep() { :; }
 run_with_heartbeat() { local output="$2"; shift 2; "$@" > "$output"; }
 call_core() {
+	printf '%s\n' "$*" >> "$tmp_dir/core-start-trace"
 	case "$*" in
+		"config render --json")
+			if [ "${MOCK_RENDER_FAILURE:-false}" = true ]; then
+				printf '{"ok":false,"code":"render_failed","message":"selected core render failed"}\n'
+				return 23
+			fi
+			printf '{"ok":true,"changed":true}\n'
+			;;
 		"runtime start --json")
 			printf '{"ok":false,"code":"command_failed","message":"controller /version connect: connection refused","details":{"stderr":"FATAL original Mihomo error","exit":17}}\n'
 			return 17
@@ -78,6 +86,7 @@ call_core() {
 	esac
 }
 call_takeover() {
+	printf 'takeover:%s\n' "$*" >> "$tmp_dir/core-start-trace"
 	if [ "${MALFORMED_STATUS:-0}" = 1 ]; then printf 'ORIGINAL STATUS STDERR\n'; return 19; fi
 	printf '{"ok":true,"status":{"runtime_running":false,"effective":false,"checks":{"fw4_table":false,"tun_interface":false}}}\n'
 }
@@ -105,6 +114,11 @@ assert f["evidence"]["mihomo_log"]["lines"][-1] == "Mihomo log 249: original std
 assert os.stat(sys.argv[1]).st_mode & 0o777 == 0o600
 PY
 cp "$TAKEOVER_LAST_FAILURE" "$tmp_dir/original-failure.json"
+python3 - "$tmp_dir/core-start-trace" <<'PY'
+import pathlib, sys
+calls = pathlib.Path(sys.argv[1]).read_text().splitlines()
+assert calls.index("config render --json") < calls.index("runtime start --json"), calls
+PY
 takeover_log_event_safe net_hotplug worker_started device SQM_IFB_test
 cmp "$tmp_dir/original-failure.json" "$TAKEOVER_LAST_FAILURE"
 takeover_logs > "$tmp_dir/report.json"
@@ -220,5 +234,28 @@ for state in ("failed", "unavailable", "passed"):
 assert "unhealthy rcode 2" in status("failed-probe.json")["dns"]["probe"]["output"]
 assert "module nixio not found" in status("unavailable-probe.json")["dns"]["probe"]["output"]
 PY
+)
+(
+	MALFORMED_STATUS=0
+	MOCK_RENDER_FAILURE=true
+	for entry in runtime_start runtime_start_takeover_run; do
+		: > "$tmp_dir/core-start-trace"
+		if "$entry" > "$tmp_dir/render-failure.json"; then
+			printf 'failed render unexpectedly started runtime\n' >&2
+			exit 1
+		else
+			rc=$?
+			[ "$entry" != runtime_start ] || [ "$rc" -eq 23 ]
+		fi
+		python3 - "$tmp_dir/render-failure.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["code"] == "render_failed" and r["message"] == "selected core render failed", r
+PY
+		if grep -Eq '^(runtime start --json|takeover:apply --json)$' "$tmp_dir/core-start-trace"; then
+			printf 'runtime or takeover started after failed render\n' >&2
+			exit 1
+		fi
+	done
 )
 printf 'rpcd takeover evidence and runtime DNS probe contracts passed\n'
