@@ -4,6 +4,7 @@
 'require ui';
 'require localclash.style as localclashStyle';
 'require localclash.task-logs as taskLogs';
+'require localclash.log-download as logDownload';
 'require localclash.dashboard as dashboardAccess';
 'require localclash.takeover-issue-report as takeoverIssueReport';
 
@@ -1791,6 +1792,13 @@ function supportAndDiagnostics() {
 	var bodyId = 'localclash-overview-mcp-body';
 
 	return section(_('帮助与诊断'), E('div', { 'class': 'localclash-support-list' }, [
+		E('details', { 'class': 'localclash-support-item', 'open': true }, [
+			E('summary', {}, [
+				E('span', {}, [ _('下载日志') ]),
+				E('small', {}, [ _('最近 12 小时 · ZIP') ])
+			]),
+			E('div', { 'class': 'localclash-support-body' }, [ logDownload.controls() ])
+		]),
 		E('details', {
 			'class': 'localclash-support-item',
 			'toggle': function(ev) {

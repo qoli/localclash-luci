@@ -2206,6 +2206,88 @@ log_storage_get() {
 	ok '"storage":'"$result"
 }
 
+logs_export_info() {
+	local result
+	[ -x /usr/libexec/localclash/log-download ] && [ -x /www/cgi-bin/cgi-exec ] || {
+		fail "logs_download_unavailable" "日志下载组件不可用，请重新安装 LuCI 软件包。"
+		return 1
+	}
+	result="$(call_core logs export --check --json)" || {
+		fail "logs_export_unsupported" "当前 Core 不支持日志 ZIP 导出，请先更新 localClash Core。"
+		return 1
+	}
+	if [ "$(printf '%s' "$result" | jsonfilter -e '@.schema_version' 2>/dev/null)" != 1 ] ||
+		[ "$(printf '%s' "$result" | jsonfilter -e '@.format' 2>/dev/null)" != zip ] ||
+		[ "$(printf '%s' "$result" | jsonfilter -e '@.max_window_seconds' 2>/dev/null)" != 43200 ]; then
+		fail "logs_export_unsupported" "Core 未提供兼容的最近 12 小时日志 ZIP 导出能力。"
+		return 1
+	fi
+	ok '"filename":"localclash-logs-'"$(date -u +%Y%m%dT%H%M%SZ)"'.zip","max_window_seconds":43200'
+}
+
+# Private stream entry for the fixed, zero-argument CGI download executable.
+# No user-supplied paths, commands or window are accepted through LuCI.
+logs_export_stream() (
+	local tmpdir workdir runtime_rc component_rc takeover_rc network_rc system_rc probe_state probe_reason runtime_running lease_active
+	umask 077
+	core_installed || { printf 'localClash Core 尚未安装。\n' >&2; exit 1; }
+	workdir="$(resolve_state_dir)" || exit 1
+	tmpdir="$(mktemp -d /tmp/localclash-log-export.XXXXXX)" || exit 1
+	trap 'rm -rf "$tmpdir"' EXIT
+	trap 'exit 1' HUP INT TERM
+	# Copy only the owning layer's log sources. Core filters timestamps and
+	# sanitizes every exported file, then streams ZIP directly to the browser.
+	[ ! -f "$LOG" ] || cp "$LOG" "$tmpdir/helper.log"
+	[ ! -f "$TAKEOVER_LOG" ] || cp "$TAKEOVER_LOG" "$tmpdir/takeover-events.jsonl"
+	(cd / && LOCALCLASH_WORKDIR="$workdir" "$CORE" runtime status --json) > "$tmpdir/runtime-status.json" 2> "$tmpdir/runtime-status.stderr"
+	runtime_rc=$?
+	(cd / && LOCALCLASH_WORKDIR="$workdir" "$CORE" component status --json) > "$tmpdir/component-status.json" 2> "$tmpdir/component-status.stderr"
+	component_rc=$?
+	(cd / && LOCALCLASH_WORKDIR="$workdir" LOCALCLASH_CORE="$CORE" "$TAKEOVER_MANAGER" status --json --probe-dns) > "$tmpdir/takeover-status.json" 2> "$tmpdir/takeover-status.stderr"
+	takeover_rc=$?
+	probe_state="$(jsonfilter -i "$tmpdir/takeover-status.json" -e '@.status.dns.probe.state' 2>/dev/null || true)"
+	probe_reason=""
+	case "$probe_state" in
+		passed|failed|unavailable) ;;
+		*)
+			probe_state=not_run
+			runtime_running="$(jsonfilter -i "$tmpdir/takeover-status.json" -e '@.status.runtime_running' 2>/dev/null || true)"
+			lease_active="$(jsonfilter -i "$tmpdir/takeover-status.json" -e '@.status.dns.lease_active' 2>/dev/null || true)"
+			if [ "$takeover_rc" -ne 0 ]; then
+				probe_reason=takeover_status_unavailable
+			else
+				case "$runtime_running:$lease_active" in
+					false:*) probe_reason=runtime_not_running ;;
+					true:false) probe_reason=dns_not_taken_over ;;
+					*) probe_state=unavailable; probe_reason=probe_result_missing ;;
+				esac
+			fi
+			;;
+	esac
+	takeover_snapshot "$tmpdir/network.txt" "$tmpdir/network.stderr"
+	network_rc=$?
+	if command -v logread >/dev/null 2>&1; then
+		# logread formats local wall time without an offset. Normalize only this
+		# captured output to UTC so Core can enforce the same 12h boundary.
+		TZ=UTC0 logread > "$tmpdir/system.log" 2> "$tmpdir/system.stderr"
+		system_rc=$?
+	else
+		printf 'logread unavailable\n' > "$tmpdir/system.stderr"
+		system_rc=127
+	fi
+	{
+		uname -srm
+		[ ! -f /etc/openwrt_release ] || cat /etc/openwrt_release
+		printf '\n%s\n' "$(luci_package_json)"
+		printf 'boot_id='; cat "$BOOT_ID_FILE" 2>/dev/null
+		printf 'uptime='; cat "$PROC_UPTIME" 2>/dev/null
+	} > "$tmpdir/environment.txt"
+	printf '{"schema_version":1,"collected_at":"%s","system_log_timezone":"UTC","dns_probe":{"state":"%s","reason":"%s"},"exit_codes":{"runtime":%s,"components":%s,"takeover_status":%s,"network_snapshot":%s,"logread":%s}}\n' \
+		"$(date -Iseconds)" "$probe_state" "$probe_reason" "$runtime_rc" "$component_rc" "$takeover_rc" "$network_rc" "$system_rc" > "$tmpdir/collection.json"
+	cd / || exit 1
+	LOCALCLASH_WORKDIR="$workdir" "$CORE" logs export --window 12h --diagnostics-dir "$tmpdir"
+)
+
 log_storage_set() {
 	local enabled result actual
 	enabled="$(jsonfilter -e '@.developer_raw' 2>/dev/null)"
@@ -6439,6 +6521,7 @@ case "$method" in
 	  "reward_policy_get": {},
 	  "reward_policy_set": { "applied": false },
 	  "log_storage_get": {},
+	  "logs_export_info": {},
 	  "log_storage_set": { "developer_raw": false },
 	  "subscription_get": {},
 	  "subscription_set": { "uris": [] },
@@ -6504,6 +6587,8 @@ JSON
 	reward_policy_get) reward_policy_get ;;
 	reward_policy_set) with_lock reward_policy_set ;;
 	log_storage_get) log_storage_get ;;
+	logs_export_info) logs_export_info ;;
+	logs_export_stream) logs_export_stream ;;
 	log_storage_set) with_lock log_storage_set ;;
 	subscription_get) subscription_get ;;
 	subscription_set) subscription_set ;;

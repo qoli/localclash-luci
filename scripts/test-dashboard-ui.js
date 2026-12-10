@@ -55,7 +55,9 @@ async function testProjectedConfig() {
 	const helper = path.join(root, 'usr/libexec/rpcd/localclash');
 	const acl = JSON.parse(fs.readFileSync(path.join(root, 'usr/share/rpcd/acl.d/luci-app-localclash.json')));
 	assert(acl['luci-app-localclash'].read.ubus.localclash.includes('dashboard_config'));
-	assert(!acl['luci-app-localclash'].read.file);
+	assert.deepStrictEqual(acl['luci-app-localclash'].read.file, {
+		'/usr/libexec/localclash/log-download': [ 'exec' ]
+	});
 	assert(!acl['luci-app-localclash'].read.ubus.file);
 	assert.deepStrictEqual(JSON.parse(execFileSync(helper, ['list'])).dashboard_config, {});
 

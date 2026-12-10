@@ -1,0 +1,5 @@
+#!/bin/sh
+# cgi-exec authenticates the LuCI session and checks the exact executable ACL.
+# Refuse arguments even if the caller has general CGI exec access.
+[ "$#" -eq 0 ] || exit 2
+exec /usr/libexec/rpcd/localclash logs_export_stream

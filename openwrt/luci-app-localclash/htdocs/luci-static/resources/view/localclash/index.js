@@ -5,6 +5,7 @@
 'require ui';
 'require localclash.style as localclashStyle';
 'require localclash.task-logs as taskLogs';
+'require localclash.log-download as logDownload';
 'require localclash.dashboard as dashboardAccess';
 
 var callStatus = rpc.declare({
@@ -1145,7 +1146,7 @@ return view.extend({
 					liveTaskButton(_('检查 LuCI 更新'), callLuciUpdate, 'cbi-button-action')
 			])),
 			section(_('Smart 选路'), rewardPolicyControls()),
-			section(_('开发者日志'), logStorageControls()),
+				section(_('日志与诊断'), E('div', {}, [ logDownload.controls(), logStorageControls() ])),
 			section(_('网络接管'), actionRow([
 				commandButton(_('应用接管'), callTakeoverApply, 'cbi-button-apply'),
 				commandButton(_('停止接管'), callTakeoverStop, 'cbi-button-reset'),

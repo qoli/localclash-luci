@@ -21,6 +21,7 @@ cp -a "${package_dir}/root/." "${build_dir}/pkg/"
 mkdir -p "${build_dir}/pkg/www"
 cp -a "${package_dir}/htdocs/." "${build_dir}/pkg/www/"
 chmod 755 "${build_dir}/pkg/usr/libexec/rpcd/localclash"
+chmod 755 "${build_dir}/pkg/usr/libexec/localclash/log-download"
 chmod 755 "${build_dir}/pkg/usr/libexec/localclash/takeover" "${build_dir}/pkg/usr/libexec/localclash/takeover-apply" "${build_dir}/pkg/usr/libexec/localclash/takeover-stop" "${build_dir}/pkg/usr/libexec/localclash/dns-guard" "${build_dir}/pkg/usr/libexec/localclash/dns-probe" "${build_dir}/pkg/usr/libexec/localclash/subscription-scheduler" "${build_dir}/pkg/etc/init.d/localclash-subscription-scheduler"
 
 cat > "${build_dir}/pkg/CONTROL/control" <<EOF
