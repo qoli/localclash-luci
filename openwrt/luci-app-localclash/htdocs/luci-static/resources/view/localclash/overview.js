@@ -56,6 +56,13 @@ var callOneClickUpdate = rpc.declare({
 	expect: { '': {} }
 });
 
+var callUpdateHistory = rpc.declare({
+	object: 'localclash',
+	method: 'one_click_update_history',
+	reject: true,
+	expect: { '': {} }
+});
+
 var callOneClickUpdatePreferences = rpc.declare({
 	object: 'localclash',
 	method: 'one_click_update_preferences',
@@ -409,6 +416,7 @@ function trackTask(title, startPromise, options) {
 	var logs;
 	var trackingError = null;
 	var lastPhase = options.task && options.task.update_phase;
+	var handedOff = options.initiallyMinimized === true;
 
 	if (options.oneClickUpdate) {
 		modal.reopen = function() {
@@ -444,8 +452,10 @@ function trackTask(title, startPromise, options) {
 			if (task && task.started_at > 0)
 				startedAt = task.started_at * 1000;
 			if (options.oneClickUpdate) {
-				if (task.running && task.update_phase && !lastPhase)
+				if (task.running && !handedOff && [ 'pools', 'validating', 'applying', 'verifying' ].indexOf(task.update_phase) >= 0) {
+					handedOff = true;
 					modal.minimize();
+				}
 				lastPhase = task.update_phase || lastPhase;
 				updateOneClickUpdateButton(Object.assign({}, task, { update_phase: lastPhase }));
 			}
@@ -1007,6 +1017,13 @@ function refreshTakeoverStatus(data, task, state) {
 	}).then(function(takeover) {
 		if (state.id === 'running')
 			replaceContent('localclash-overview-state', statePanel(state, takeover));
+		var dnsStatus = document.getElementById('localclash-update-dns');
+		if (dnsStatus && task.task === 'one_click_update' && task.done) {
+			var dns = takeover && takeover.status && takeover.status.dns;
+			var probe = dns && dns.probe && dns.probe.state;
+			dnsStatus.textContent = probe === 'passed' ? _('DNS 查询正常') :
+				(probe === 'failed' ? _('DNS 查询失败') : _('DNS 查询未验证'));
+		}
 		replaceContent('localclash-overview-summary-body', summaryTable(data, takeover, task, state));
 	});
 }
@@ -1049,6 +1066,7 @@ function statusFailureMessage(data) {
 }
 
 function refreshOverviewStatus() {
+	refreshUpdateHistory();
 	var takeover = { pending: true };
 
 	return Promise.all([
@@ -1277,7 +1295,7 @@ function syncDefaultPolicyPreference(data) {
 	var preferences = data && data.preferences ? data.preferences : {};
 	var oneClickUpdate = preferences.one_click_update || {};
 
-	return oneClickUpdate.sync_default_policy !== false;
+	return !!(data && data.ok === true && oneClickUpdate.sync_default_policy === true);
 }
 
 function summaryActionRow(item, status, actions) {
@@ -1295,6 +1313,8 @@ function oneClickUpdateSyncDefaultPolicy() {
 
 function setOneClickUpdatePreference(syncDefaultPolicy) {
 	return callOneClickUpdatePreferencesSet(syncDefaultPolicy).then(function(result) {
+		if (!result || result.ok !== true || syncDefaultPolicyPreference(result) !== syncDefaultPolicy)
+			throw new Error((result && result.message) || _('保存更新偏好失败。'));
 		oneClickUpdatePreferencesData = result;
 		return result;
 	});
@@ -1303,9 +1323,12 @@ function setOneClickUpdatePreference(syncDefaultPolicy) {
 function oneClickUpdateHandler() {
 	var syncDefaultPolicy = oneClickUpdateSyncDefaultPolicy();
 
-	return setOneClickUpdatePreference(syncDefaultPolicy).then(function() {
-		return callOneClickUpdate(syncDefaultPolicy);
-	});
+	// The locked helper saves the selection. Never save a guessed preference
+	// when loading failed or a previous preference write is still in flight.
+	var checkbox = document.getElementById('localclash-overview-sync-default-policy');
+	if (!checkbox || checkbox.disabled || !oneClickUpdatePreferencesData || oneClickUpdatePreferencesData.ok !== true)
+		return Promise.reject(new Error(_('更新偏好尚未确认，请刷新页面后重试。')));
+	return callOneClickUpdate(syncDefaultPolicy);
 }
 
 function oneClickUpdateButton() {
@@ -1317,6 +1340,8 @@ function oneClickUpdateButton() {
 
 function oneClickUpdatePreferenceControl() {
 	var checked = syncDefaultPolicyPreference(oneClickUpdatePreferencesData);
+	var valid = oneClickUpdatePreferencesData && oneClickUpdatePreferencesData.ok === true &&
+		typeof (((oneClickUpdatePreferencesData.preferences || {}).one_click_update || {}).sync_default_policy) === 'boolean';
 
 	return E('label', { 'class': 'localclash-inline-check' }, [
 		namedControl(E('input', {
@@ -1324,13 +1349,19 @@ function oneClickUpdatePreferenceControl() {
 			'type': 'checkbox',
 			'name': 'localclash-overview-sync-default-policy',
 			'checked': checked ? 'checked' : null,
+			'disabled': valid ? null : 'disabled',
 			'change': function(ev) {
-				setOneClickUpdatePreference(ev.target.checked === true).catch(showError);
+				var box = ev.target;
+				box.disabled = true;
+				setOneClickUpdatePreference(box.checked === true).catch(function(err) {
+					box.checked = syncDefaultPolicyPreference(oneClickUpdatePreferencesData);
+					showError(err);
+				}).finally(function() { box.disabled = false; });
 			}
 		}), 'localclash-overview-sync-default-policy'),
 		E('span', { 'class': 'localclash-inline-check-title' }, [ _('同步最新默认策略（推荐）') ]),
 		E('span', { 'class': 'localclash-inline-check-help' }, [
-			_('会用最新内置默认策略完全覆盖本地策略补丁；取消勾选可保留当前本地策略。')
+			valid ? _('会用最新内置默认策略完全覆盖本地策略补丁；取消勾选可保留当前本地策略。') : _('读取更新偏好失败，已暂停一键更新。请刷新页面重试。')
 		])
 	]);
 }
@@ -1344,7 +1375,7 @@ function preserveCustomSitesIndicator() {
 			'disabled': 'disabled',
 			'aria-disabled': 'true'
 		}),
-		E('span', { 'class': 'localclash-inline-check-title' }, [ _('保留用戶自訂網站列表') ]),
+		E('span', { 'class': 'localclash-inline-check-title' }, [ _('保留自定义网站列表') ]),
 		E('span', { 'class': 'localclash-inline-check-help' }, [
 			_('固定保留自定义代理、直连和禁止访问网站列表，不受默认策略同步影响。')
 		])
@@ -1371,7 +1402,13 @@ function oneClickUpdateSection() {
 				}
 			}, [ _('查看进度') ])
 		]),
+		E('p', { 'id': 'localclash-update-plan', 'class': 'localclash-muted' }),
 		E('p', { 'id': 'localclash-update-task-status', 'role': 'status', 'style': 'display:none' }),
+		E('div', { 'id': 'localclash-update-report' }),
+		E('details', { 'class': 'localclash-inline-details' }, [
+			E('summary', {}, [ _('最近 10 次更新') ]),
+			E('div', { 'id': 'localclash-update-history' }, [ _('正在读取记录…') ])
+		]),
 		E('details', { 'class': 'localclash-inline-details' }, [
 			E('summary', {}, [ _('更新范围与策略选项') ]),
 			E('div', { 'class': 'localclash-details-body' }, [
@@ -1422,6 +1459,90 @@ function updateCheckStatus(name, check) {
 	return formatText(_('%s检查失败：%s'), name, check.message || check.code || _('未收到有效的版本信息'));
 }
 
+function updateStageLabel(phase) {
+	return ({
+		luci: _('检查 LuCI 安装包'), core: _('检查 localClash 核心与基础文件'),
+		mihomo: _('核对 Mihomo 核心'), dashboard: _('核对 Dashboard'),
+		subscription: _('刷新订阅'), policy: _('同步默认策略与订阅'),
+		pools: _('准备线路池'), validating: _('验证配置'), applying: _('应用更新'),
+		verifying: _('检查服务状态')
+	})[phase] || _('准备更新材料');
+}
+
+function updateStrategyLabel(strategy) {
+	return ({ hot_reload: _('热加载'), process_restart: _('进程重启'), none: _('未切换运行时') })[strategy] || '';
+}
+
+function refreshUpdateHistory() {
+	var history = document.getElementById('localclash-update-history');
+	if (!history)
+		return;
+	callUpdateHistory().then(function(result) {
+		var entries = result.entries || [];
+		if (!Array.isArray(entries) || result.ok !== true)
+			throw new Error();
+		if (!entries.length) {
+			history.textContent = _('暂无更新记录。');
+			return;
+		}
+		var labels = { cancelled: _('已中止'), interrupted: _('已中断'), updated: _('已更新'), unchanged: _('无变化'), warnings: _('有警告'),
+			failed_recovered: _('更新失败，原状态已核对'), attention_required: _('需要处理') };
+		replaceContent(history.id, entries.map(function(entry) {
+			return E('div', { 'class': 'localclash-update-record' }, [
+				E('time', {}, [ new Date(entry.completed * 1000).toLocaleString() ]),
+				E('strong', {}, [ labels[entry.outcome] || _('失败') ]),
+				E('span', {}, [ entry.code ? updateStageLabel(entry.phase) + ' · ' + entry.code : updateStrategyLabel(entry.strategy) ]),
+				E('span', {}, [ formatText(_('%s 秒'), Math.max(0, entry.completed - entry.started)) ])
+			]);
+		}));
+	}).catch(function() { history.textContent = _('无法读取更新记录。'); });
+}
+
+function renderUpdateReport(task) {
+	var result = task.result || {};
+	var items = [];
+	if (result.ok === true) {
+		var parts = [ [ 'LuCI', result.luci ], [ 'localClash', result.core ], [ 'Mihomo', result.mihomo ], [ 'Dashboard', result.dashboard ] ];
+		var summary = parts.filter(function(pair) { return pair[1]; }).map(function(pair) {
+			var value = pair[1];
+			return pair[0] + ' ' + (value.changed ? _('已更新') : (value.status && value.status.skipped ? _('已跳过') : _('无变化')));
+		});
+		if (result.subscription && result.subscription.configured) {
+			var refreshed = (result.subscription.refresh || {}).status || {};
+			var contentChanged = (refreshed.subscription || refreshed).content_changed;
+			summary.push(contentChanged === false ? _('订阅无变化') : _('订阅已刷新'));
+			if (refreshed.template && refreshed.template.patch_registry)
+				summary.push(refreshed.template.patch_registry.imported ? _('默认策略已同步') : _('默认策略无变化'));
+		}
+		if (result.custom_sites_preservation && result.custom_sites_preservation.verified)
+			summary.push(_('自定义网站已核对'));
+		items.push(E('p', {}, [ summary.join(' · ') ]));
+		var health = [ updateStrategyLabel(result.strategy) ];
+		if (result.runtime)
+			health.push(result.runtime.recovered ? _('Mihomo 运行中') : _('原运行时已停止'));
+		if (result.takeover)
+			health.push(result.takeover.recovered ? _('接管已生效') : _('接管未启用'));
+		if (result.mcp_service && result.mcp_service.mcp && result.mcp_service.mcp.healthy)
+			health.push(_('MCP 正常'));
+		if (task.completed_at && task.started_at)
+			health.push(formatText(_('%s 秒'), Math.max(0, task.completed_at - task.started_at)));
+		items.push(E('p', {}, [ health.filter(Boolean).join(' · '),
+			result.takeover && result.takeover.recovered ? E('span', { 'id': 'localclash-update-dns' }, [ _('正在核对 DNS…') ]) : null
+		]));
+		(result.warnings || []).forEach(function(warning) { items.push(E('p', {}, [ String(warning) ])); });
+	} else {
+		if (result.recovery && result.recovery.summary)
+			items.push(E('p', {}, [ result.recovery.summary ]));
+		if (result.cause && result.cause.message && result.cause.message !== result.message)
+			items.push(E('p', {}, [ result.cause.message ]));
+		items.push(E('p', {}, [ _('重试会重新核对已完成的项目，只应用仍需更新的内容。') ]));
+		items.push(E('button', { 'type': 'button', 'class': 'btn cbi-button', 'click': function() {
+			document.getElementById('localclash-one-click-update-button').click();
+		} }, [ _('重试失败的更新') ]));
+	}
+	replaceContent('localclash-update-report', items);
+}
+
 function updateOneClickUpdateButton(task) {
 	var button = document.getElementById('localclash-one-click-update-button');
 	var progress = document.getElementById('localclash-one-click-update-progress');
@@ -1436,29 +1557,34 @@ function updateOneClickUpdateButton(task) {
 	if (status) {
 		var message = '';
 		if (running) {
-			message = task.update_phase ? _('必要材料已经准备就绪，进入后台继续完成自动化更新任务。') : _('后台更新中 · 正在下载和准备更新材料。');
+			message = _('后台更新中 · 正在') + updateStageLabel(task.update_phase) + '…';
 			if (task.update_phase === 'pools')
-				message += _(' 正在准备线路池。');
-			if (task.update_phase === 'validating')
-				message += _(' 正在验证配置。');
-			if (task.update_phase === 'applying')
-				message += _(' 正在应用更新。');
+				message = _('必要材料已经准备就绪，正在准备线路池。');
 		} else if (update && task.done) {
 			var result = task.result || {};
+			if (document.getElementById('localclash-update-report'))
+				renderUpdateReport(task);
 			message = result.ok === true ? (result.summary || _('更新完成。')) :
 				formatText(_('更新失败：%s'), result.message || result.code || _('请查看最近任务日志。'));
 		}
+		var checkbox = document.getElementById('localclash-overview-sync-default-policy');
+		if (checkbox && checkbox.disabled && !running && (!oneClickUpdatePreferencesData || !oneClickUpdatePreferencesData.ok))
+			message = _('无法读取策略偏好，已暂停更新。请刷新页面重试。');
+		var report = document.getElementById('localclash-update-report');
+		if (report && (running || !update))
+			report.textContent = '';
 		status.textContent = message;
 		status.style.display = message ? '' : 'none';
 	}
 
 	if (button && button.getAttribute('aria-busy') !== 'true')
-		button.disabled = !!(task && task.running === true);
+		button.disabled = !!(task && task.running === true) || !!(checkbox && checkbox.disabled && (!oneClickUpdatePreferencesData || !oneClickUpdatePreferencesData.ok));
 }
 
 function refreshOneClickUpdateCheck(data, updating) {
 	var versions = document.getElementById('localclash-current-versions');
 	var status = document.getElementById('localclash-one-click-update-status');
+	var plan = document.getElementById('localclash-update-plan');
 	var names = [ _('LuCI 界面'), _('localClash 核心') ];
 	var labels = names.map(function(name) { return formatText(_('%s：正在检查…'), name); });
 
@@ -1466,7 +1592,11 @@ function refreshOneClickUpdateCheck(data, updating) {
 		return Promise.resolve();
 	if (versions)
 		versions.textContent = currentVersionsSummary(data);
+	if (plan)
+		plan.textContent = updating ? '' : _('正在检查 Mihomo 和 Dashboard…');
 	if (updating) {
+		if (status.dataset)
+			status.dataset.checkId = 'updating';
 		status.textContent = _('更新完成后检查版本。');
 		return Promise.resolve();
 	}
@@ -1477,6 +1607,8 @@ function refreshOneClickUpdateCheck(data, updating) {
 
 	status.textContent = labels.join('；');
 	function showError(err) {
+		if (plan)
+			plan.textContent = _('组件检查暂时不可用，更新时会重新核验。');
 		var message = err.message || err.code || _('未收到有效的版本信息');
 		labels = labels.map(function(label, index) {
 			return results[index] ? label : updateCheckStatus(names[index], { message: message });
@@ -1484,9 +1616,11 @@ function refreshOneClickUpdateCheck(data, updating) {
 		status.textContent = labels.join('；');
 	}
 	function poll(runId) {
-		if (!status.isConnected)
+		if (!status.isConnected || status.dataset && status.dataset.checkId && status.dataset.checkId !== runId)
 			return Promise.resolve();
 		return callUpdateChecksStatus(runId).then(function(snapshot) {
+			if (status.dataset && status.dataset.checkId !== runId)
+				return;
 			if (!snapshot || snapshot.ok !== true || snapshot.run_id !== runId)
 				throw snapshot || {};
 			results = [ snapshot.luci, snapshot.core ];
@@ -1495,7 +1629,21 @@ function refreshOneClickUpdateCheck(data, updating) {
 					labels[index] = updateCheckStatus(names[index], result);
 			});
 			status.textContent = labels.join('；');
-			if (results[0] && results[1])
+			if (plan && snapshot.plan) {
+				var components = snapshot.plan.status || {};
+				var steps = [ [ 'Mihomo', components.mihomo ], [ 'Dashboard', components.dashboard ] ].map(function(pair) {
+					var item = pair[1] || {};
+					if (item.action === 'skip')
+						return pair[0] + ' ' + item.latest_version + _(' 已是最新');
+					if (item.latest_version)
+						return pair[0] + ' ' + (item.current_version ? item.current_version + ' → ' : '') + item.latest_version + _('（更新时核验）');
+					return pair[0] + _(' 暂时无法检查');
+				});
+				var runtime = productStatus(data).runtime || {};
+				steps.push(runtime.core_switch_pending ? _('所选核心待切换，将重启进程') : _('有订阅时刷新，按实际变化应用配置'));
+				plan.textContent = steps.join(' · ');
+			}
+			if (results[0] && results[1] && snapshot.plan !== null)
 				return;
 			return new Promise(function(resolve) { window.setTimeout(resolve, 1000); }).then(function() { return poll(runId); });
 		});
@@ -1504,6 +1652,8 @@ function refreshOneClickUpdateCheck(data, updating) {
 	return callUpdateChecksStart().then(function(start) {
 		if (!start || start.ok !== true || !start.run_id)
 			throw start || {};
+		if (status.dataset)
+			status.dataset.checkId = start.run_id;
 		return poll(start.run_id);
 	}).catch(showError);
 }

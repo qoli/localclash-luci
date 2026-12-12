@@ -438,3 +438,21 @@ body[data-page^="admin-services-localclash"] :is(.localclash-result, .localclash
 	.localclash-custom-site-warning td:first-child { border-left: 0; padding-left: 0 !important; }
 	body[data-page^="admin-services-localclash"] .modal { padding: 20px; }
 }
+
+.localclash-update-record {
+	display: grid;
+	grid-template-columns: minmax(155px, 1.3fr) 1fr minmax(0, 2fr) auto;
+	gap: 8px 16px;
+	align-items: baseline;
+	padding: 12px 0;
+	font-size: 14px;
+	overflow-wrap: anywhere;
+}
+.localclash-update-record + .localclash-update-record { border-top: 1px solid var(--lc-line); }
+.localclash-update-record time, .localclash-update-record span { color: var(--lc-muted); }
+#localclash-update-report, #localclash-update-plan { overflow-wrap: anywhere; font-size: 14px; }
+#localclash-update-task-status { font-weight: 550; }
+@media (max-width: 650px) {
+	.localclash-update-record { grid-template-columns: minmax(0, 1fr) auto; }
+}
+#localclash-update-dns { margin-inline-start: 0.8em; }

@@ -51,6 +51,11 @@ const { updateOneClickUpdateButton, refreshOneClickUpdateCheck } = getUpdateStat
 );
 
 async function test() {
+	const preference = new Function(overviewSource.match(/function syncDefaultPolicyPreference[\s\S]*?\n}/)[0] + ';return syncDefaultPolicyPreference;')();
+	for (const unavailable of [ null, {}, { ok: false }, { ok: true, preferences: {} } ])
+		assert.strictEqual(preference(unavailable), false, 'missing preference must not opt into a template reset');
+	for (const selected of [ true, false ])
+		assert.strictEqual(preference({ ok: true, preferences: { one_click_update: { sync_default_policy: selected } } }), selected);
 	const button = elements['localclash-one-click-update-button'];
 	const status = elements['localclash-one-click-update-status'];
 	await refreshOneClickUpdateCheck({}, true);

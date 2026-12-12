@@ -313,6 +313,7 @@ reset_case
 MOCK_CORE_SWITCH_PENDING=true
 MOCK_CORE_SWITCH_AFTER=true
 capture_restart
+assert_json "$result"
 [ "$result_rc" -ne 0 ] || fail_test "unapplied core switch returned success"
 printf '%s' "$result" | grep -q 'core_switch_not_applied' || fail_test "unapplied selection was hidden"
 

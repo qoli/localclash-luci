@@ -74,7 +74,7 @@ assert(!viewSource.includes('conflict'), 'warning must not depend on a Core conf
 assert(overviewSource.includes("'id': 'localclash-overview-preserve-custom-sites'"));
 assert(overviewSource.includes("'checked': 'checked'"));
 assert(overviewSource.includes("'disabled': 'disabled'"));
-assert(overviewSource.includes("_('保留用戶自訂網站列表')"));
+assert(overviewSource.includes("_('保留自定义网站列表')"));
 assert(!overviewSource.includes("name': 'localclash-overview-preserve-custom-sites'"));
 
 // Exercise the real view's load, rendering and event handlers with a small DOM

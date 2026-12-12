@@ -128,7 +128,9 @@ async function testMcpHelpDisclosure() {
 let takeoverResult;
 const requests = [];
 const rendered = new Map();
+const dnsStatus = {};
 const runtimeContext = vm.createContext({
+	document: { getElementById: id => id === 'localclash-update-dns' ? dnsStatus : null },
 	_: value => value,
 	E: (tag, attrs, children) => ({ tag, attrs, children }),
 	dashboardURL: null,
@@ -181,7 +183,8 @@ assert.strictEqual(runtimeContext.runtimeWarning({ ...runtime, ok: false }), '')
 	const runningData = { core: { installed: true }, status: { runtime: { running: true } } };
 	const mihomoRow = () => rendered.get('localclash-overview-summary-body').children[0].children[1];
 	takeoverResult = runtime;
-	await runtimeContext.refreshTakeoverStatus(runningData, {}, running);
+	await runtimeContext.refreshTakeoverStatus(runningData, { task: 'one_click_update', done: true }, running);
+	assert.strictEqual(dnsStatus.textContent, 'DNS 查询失败');
 	const panel = rendered.get('localclash-overview-state');
 	assert.match(JSON.stringify(panel), /运行中 · 不稳定/);
 	assert.match(panel.attrs.class, /localclash-state-panel-warning/);

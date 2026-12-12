@@ -42,8 +42,10 @@ json_bool() {
 	return 1
 }
 case "$expr" in
+	@.already_applied) json_bool already_applied ;;
+	@.status.core_switch_pending) json_bool core_switch_pending ;;
 	'@.warnings'|'@.warnings[*]')
-		printf '%s\n' "$content" | python3 -c 'import json,sys; value=json.load(sys.stdin); warnings=value.get("warnings", []) if isinstance(value, dict) else []; print(json.dumps(warnings) if sys.argv[1] == "@.warnings" else "\n".join(warnings))' "$expr"
+		printf '%s\n' "$content" | python3 -c 'import json,sys; value=json.load(sys.stdin); warnings=value.get("warnings", []) if isinstance(value, dict) else []; print((json.dumps(warnings) if warnings else "[ ]") if sys.argv[1] == "@.warnings" else "\n".join(warnings))' "$expr"
 		;;
 	@.sync_default_policy)
 		json_bool sync_default_policy
@@ -150,6 +152,9 @@ case "$expr" in
 	@.ok)
 		json_bool ok
 		;;
+	@.outcome|@.strategy|@.task_id)
+		printf '%s\n' "$content" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1][2:], ""))' "$expr"
+		;;
 	@.code)
 		printf '%s\n' "$content" | sed -n 's/.*"code"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 		;;
@@ -175,6 +180,15 @@ TAKEOVER_REPAIR_TICKET="${tmp_dir}/takeover/repair-ticket"
 TAKEOVER_STATE_STATUS="${tmp_dir}/takeover/status"
 TASK_STEP_TIMEOUT=0
 mkdir -p "$STATE_DIR/.runtime"
+
+# iStoreOS jsonfilter prints "[ ]" and its BusyBox tr does not expand [:space:].
+tr() {
+	if [ "$*" = "-d [:space:]" ]; then
+		cat
+	else
+		command tr "$@"
+	fi
+}
 
 trace() {
 	printf '%s\n' "$1" >> "${tmp_dir}/trace"
@@ -280,7 +294,7 @@ one_click_update_reexec() {
 
 bootstrap_core() {
 	trace "bootstrap_core"
-	printf '{"ok":true,"changed":true,"summary":"core updated"}\n'
+	printf '{"ok":true,"changed":%s,"summary":"core updated"}\n' "${MOCK_SOFTWARE_CHANGED:-true}"
 }
 
 service_status() {
@@ -374,7 +388,7 @@ call_core() {
 			fi
 			;;
 		"component update dashboard --json")
-			printf '{"ok":true,"changed":true,"summary":"dashboard updated"}\n'
+			printf '{"ok":true,"changed":%s,"summary":"dashboard updated","warnings":%s}\n' "${MOCK_SOFTWARE_CHANGED:-true}" "${MOCK_DASHBOARD_WARNINGS:-[]}"
 			;;
 		"custom-sites list --json")
 			if [ "${MOCK_CUSTOM_SITES_INVALID:-0}" = "1" ]; then
@@ -395,7 +409,7 @@ call_core() {
 			fi
 			;;
 		"subscription status --json")
-			printf '{"status":{"configured":true}}\n'
+			printf '{"status":{"configured":%s}}\n' "${MOCK_CONFIGURED:-true}"
 			;;
 		"subscription refresh --json")
 			assert_material_core "$*"
@@ -439,7 +453,7 @@ call_core() {
 				printf '{"ok":false,"code":"mihomo_config_invalid","message":"candidate config invalid"}\n'
 				return 1
 			fi
-			printf '{"ok":true,"changed":false,"summary":"config valid"}\n'
+			printf '{"ok":true,"changed":false,"already_applied":%s,"summary":"config valid"}\n' "${MOCK_APPLIED:-false}"
 			;;
 		"runtime restart --strategy process_restart --json"|"runtime restart --strategy hot_reload --json")
 			assert_material_core "$*"
@@ -461,7 +475,14 @@ call_takeover() {
 				printf '{"ok":false,"code":"runtime_facts_failed","message":"Core runtime facts could not be read."}\n'
 				return 1
 			fi
-			if [ "${MOCK_TAKEOVER_INITIAL_INACTIVE:-0}" = "1" ]; then
+			if [ "${MOCK_LOST_INACTIVE:-0}" = 1 ]; then
+				local live=true
+				if [ -f "$tmp_dir/inactive" ]; then live=false; fi
+				: > "$tmp_dir/inactive"
+				printf '{"status":{"effective":false,"runtime_running":%s,"profile_mode":"router"}}\n' "$live"
+			elif [ "${MOCK_PENDING:-0}" = 1 ]; then
+				printf '{"status":{"effective":true,"runtime_running":true,"profile_mode":"router","core_switch_pending":true}}\n'
+			elif [ "${MOCK_TAKEOVER_INITIAL_INACTIVE:-0}" = "1" ]; then
 				printf '{"status":{"effective":false,"runtime_running":true,"profile_mode":"router"}}\n'
 			elif [ "${MOCK_RUNTIME_NOT_RECOVERED:-0}" = "1" ]; then
 				takeover_status_count="$(cat "${tmp_dir}/takeover-status-count" 2>/dev/null || printf '0')"
@@ -554,6 +575,29 @@ assert_json "$result"
 [ "$result_rc" -eq 0 ] || fail_test "unchanged Mihomo material failed one-click update: ${result}"
 [ "$(grep -c '^call_core runtime restart --strategy hot_reload --json$' "${tmp_dir}/trace")" -eq 1 ] || fail_test "unchanged Mihomo material did not use exactly one final hot reload"
 grep -q '^call_core runtime restart --strategy process_restart --json$' "${tmp_dir}/trace" && fail_test "byte-identical Mihomo material caused a process restart"
+
+(
+	export MOCK_LUCI_CHANGED=false MOCK_MIHOMO_UNCHANGED=1 MOCK_SOFTWARE_CHANGED=false MOCK_APPLIED=true
+	set_task_input '{"version":1,"sync_default_policy":false}'
+	: > "${tmp_dir}/trace"
+	capture_one_click_update
+	assert_json "$result"
+	printf '%s' "$result" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and not r["changed"] and r["outcome"]=="unchanged" and r["strategy"]=="none"'
+	! grep -q 'runtime restart' "${tmp_dir}/trace" || fail_test "unchanged inputs caused reload"
+	export MOCK_DASHBOARD_WARNINGS='["dashboard skipped"]'
+	capture_one_click_update
+	printf '%s' "$result" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["warnings"]==["dashboard skipped"] and r["outcome"]=="warnings"'
+	unset MOCK_DASHBOARD_WARNINGS
+	export MOCK_PENDING=1
+	capture_one_click_update
+	assert_json "$result"
+	[ "$result_rc" = 0 ] && grep -q 'runtime restart --strategy process_restart' "${tmp_dir}/trace" || fail_test "pending selection did not restart: $result"
+	unset MOCK_PENDING
+	export MOCK_LOST_INACTIVE=1 MOCK_CONFIGURED=false
+	capture_one_click_update
+	printf '%s' "$result" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert not r["ok"] and r["outcome"]=="attention_required" and r["cause"]["code"]=="runtime_not_running"'
+	clear_task_input
+)
 
 : > "${tmp_dir}/trace"
 set_task_input '{"version":1,"sync_default_policy":false}'
@@ -993,5 +1037,45 @@ assert_json "$result"
 printf '%s\n' "$result" | grep -q '"code":"mihomo_config_invalid"' || fail_test "final material validation failure was not preserved: ${result}"
 grep -q '^call_core runtime restart ' "${tmp_dir}/trace" && fail_test "invalid final Mihomo material restarted the runtime"
 [ ! -e "$(cat "${tmp_dir}/staged-core")" ] || fail_test "final validation failure left a staged executable"
+
+# The public history must be bounded and must never copy payloads, URLs or errors.
+(
+	TASK_STATUS="$tmp_dir/task-status"
+	printf '%s\n' '{"task_id":"one-click.712.983"}' > "$TASK_STATUS"
+	task_started_at() { printf '%s\n' "$seq"; }
+	now_epoch() { printf '%s\n' "$((seq+2))"; }
+	printf '%s\n' validating > "$TASK_STATUS.phase"
+	for seq in {1..11}; do
+		printf '%s\n' '{"outcome":"unchanged","strategy":"none","message":"private"}' > "$tmp_dir/result.json"
+		one_click_history_record "$tmp_dir/result.json"
+	done
+	seq=12
+	printf '%s\n' 'unexpected private phase' > "$TASK_STATUS.phase"
+	printf '%s\n' '{"outcome":"private","strategy":"private","code":"https://private","details":"private"}' > "$tmp_dir/result.json"
+	one_click_history_record "$tmp_dir/result.json"
+	one_click_update_history | python3 -c '
+import json,sys
+result = json.load(sys.stdin)
+assert result["ok"] and "private" not in json.dumps(result)
+entries = result["entries"]
+assert [e["started"] for e in entries] == list(range(12, 2, -1))
+assert entries[0] == dict(id="712.983", started=12, completed=14, outcome="failed", strategy="unknown", phase="preparing", code="unknown")
+assert entries[1] == dict(id="712.983", started=11, completed=13, outcome="unchanged", strategy="none", phase="validating", code="")
+'
+	TASK_RESULT="$tmp_dir/result.json"
+	task_name() { printf 'one_click_update\n'; }
+	seq=13
+	for code in task_interrupted task_cancelled; do
+		printf '{"ok":false,"code":"%s"}\n' "$code" > "$TASK_RESULT"
+		write_task_done 130 "$(cat "$TASK_RESULT")"
+	done
+	one_click_update_history | python3 -c '
+import json,sys
+entries=json.load(sys.stdin)["entries"]
+assert len(entries)==10 and [e["started"] for e in entries]==list(range(13,3,-1))
+assert entries[0]["outcome"]=="cancelled" and entries[0]["code"]=="task_cancelled"
+'
+
+)
 
 printf 'rpcd one-click update tests passed\n'

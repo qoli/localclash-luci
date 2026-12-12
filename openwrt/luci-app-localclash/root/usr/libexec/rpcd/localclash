@@ -1054,6 +1054,11 @@ write_task_done() {
 	task="$(task_name)"
 	started="$(task_started_at)"
 	completed="$(now_epoch)"
+	if [ "$task" = one_click_update ] && [ -s "$TASK_RESULT" ]; then
+		# Normal completion, explicit cancellation and stale task recovery all
+		# finish here. The final cancellation supersedes an interim interruption.
+		one_click_history_record "$TASK_RESULT" || log_line "一键更新：无法保存更新历史"
+	fi
 	cancellable="$(jsonfilter -i "$TASK_STATUS" -e '@.cancellable' 2>/dev/null || true)"
 	extra=""
 	if [ "$task" = one_click_update ]; then
@@ -1249,7 +1254,7 @@ update_checks_start() (
 	# workers close fd 9 and never hold an rpcd request or its pipes open.
 	flock -x 9 || { fail "update_check_state_failed" "无法锁定版本检查状态。"; return; }
 	if [ -f "$UPDATE_CHECK_DIR/current" ] && read -r run_id < "$UPDATE_CHECK_DIR/current" &&
-		{ [ ! -f "$UPDATE_CHECK_DIR/$run_id/core.json" ] || [ ! -f "$UPDATE_CHECK_DIR/$run_id/luci.json" ]; } &&
+		{ [ ! -f "$UPDATE_CHECK_DIR/$run_id/core.json" ] || [ ! -f "$UPDATE_CHECK_DIR/$run_id/luci.json" ] || [ ! -f "$UPDATE_CHECK_DIR/$run_id/plan.json" ]; } &&
 		! flock -n "$UPDATE_CHECK_DIR/$run_id/worker.lock" true; then
 		ok '"run_id":"'"$run_id"'"'
 		return
@@ -1267,6 +1272,13 @@ update_checks_start() (
 	(
 		write_update_check_result "$dir" luci &
 		write_update_check_result "$dir" core &
+		(
+			LOG="$dir/plan.log"
+			if ! call_core component plan --json > "$dir/plan.tmp" || [ ! -s "$dir/plan.tmp" ]; then
+				printf '{"ok":false}\n' > "$dir/plan.tmp"
+			fi
+			mv "$dir/plan.tmp" "$dir/plan.json"
+		) &
 		wait
 	) 9>&- </dev/null >"$dir/worker.log" 2>&1 &
 	printf '%s\n' "$run_id" > "$UPDATE_CHECK_DIR/current.tmp" && mv "$UPDATE_CHECK_DIR/current.tmp" "$UPDATE_CHECK_DIR/current" || {
@@ -1301,7 +1313,7 @@ update_checks_status() (
 	running=false
 	flock -n "$dir/worker.lock" true || running=true
 	printf '{"ok":true,"run_id":"%s"' "$run_id"
-	for kind in luci core; do
+	for kind in luci core plan; do
 		printf ',"%s":' "$kind"
 		if [ -s "$dir/$kind.json" ]; then
 			cat "$dir/$kind.json"
@@ -1344,7 +1356,9 @@ task_cancel() {
 	cancellable="$(jsonfilter -i "$TASK_STATUS" -e '@.cancellable' 2>/dev/null || true)"
 	if [ "$task" = runtime_restart ] || [ "$cancellable" = false ]; then
 		if task_status_running; then
-			if [ "$task" = subscription_set ]; then
+			if [ "$task" = one_click_update ]; then
+				fail "task_not_cancellable" "一键更新已进入运行时切换和验证阶段，不能中途取消。"
+			elif [ "$task" = subscription_set ]; then
 				fail "task_not_cancellable" "订阅已进入运行时重启和网络接管验证阶段，不能中途取消；关闭页面不会停止任务。"
 			elif [ "$task" = subscription_schedule ]; then
 				fail "task_not_cancellable" "订阅更新和热加载任务不能中途取消；关闭页面不会停止任务。"
@@ -2484,12 +2498,12 @@ runtime_restart_continuity_run() {
 	core_switch_pending="$(jsonfilter -i "$tmpdir/before.json" -e '@.status.core_switch_pending' 2>/dev/null || true)"
 	if [ "$core_switch_pending" = true ]; then
 		if [ "$strategy" != process_restart ]; then
-			runtime_continuity_fail "core_switch_requires_process_restart" "已选核心与运行核心不同，请执行进程重启以应用所选核心。" "preflight_status" false false '{}'
+			runtime_continuity_fail "core_switch_requires_process_restart" "已选核心与运行核心不同，请执行进程重启以应用所选核心。" "preflight_status" false false ''
 			rm -rf "$tmpdir"
 			return 1
 		fi
-		log_line "核心切换：正在按已选核心生成配置"
-		if ! call_core config render --json > "$tmpdir/render.json"; then
+		# The one-click transaction already rendered and attested this candidate.
+		if [ "$source" != one_click_update_batch ] && ! call_core config render --json > "$tmpdir/render.json"; then
 			details="$(runtime_continuity_core_error_details "$tmpdir/render.json")"
 			runtime_continuity_fail "core_switch_render_failed" "所选核心的配置生成失败，原运行时未停止。" "config_render" false false "$details"
 			rm -rf "$tmpdir"
@@ -2538,7 +2552,7 @@ runtime_restart_continuity_run() {
 	fi
 
 	if [ "$(jsonfilter -i "$tmpdir/runtime-after.json" -e '@.status.core_switch_pending' 2>/dev/null || true)" = true ]; then
-		runtime_continuity_fail "core_switch_not_applied" "运行时已重启，但仍未运行所选核心。" "runtime_verify" true true '{}'
+		runtime_continuity_fail "core_switch_not_applied" "运行时已重启，但仍未运行所选核心。" "runtime_verify" true true ''
 		rm -rf "$tmpdir"
 		return 1
 	fi
@@ -3493,17 +3507,80 @@ one_click_update_resume() {
 		return 1
 	fi
 	ONE_CLICK_UPDATE_RESUME=1
-	one_click_update_run
-	rc=$?
+	# A pre-history parent cannot persist this handoff's result itself.
+	local legacy_result=""
+	if [ -z "${ONE_CLICK_PHASE_RECORD:-}" ]; then
+		legacy_result="$(mktemp /tmp/localclash-handoff.XXXXXX)" || legacy_result=""
+	fi
+	if [ -n "$legacy_result" ]; then
+		ONE_CLICK_PHASE_RECORD="$TASK_STATUS.phase" one_click_update_run > "$legacy_result"
+		rc=$?
+		one_click_history_record "$legacy_result" || log_line "一键更新：无法保存交接历史"
+		cat "$legacy_result"
+		rm -f "$legacy_result" "$TASK_STATUS.phase"
+	else
+		one_click_update_run
+		rc=$?
+	fi
 	one_click_update_resume_cleanup
 	trap - EXIT INT TERM
 	return "$rc"
 }
 
+# Keep only bounded, non-sensitive task facts. Never persist provider errors,
+# URLs, controller responses, full results or configuration in the history.
+one_click_history_record() {
+	local result path tmp outcome phase started finished strategy code task_id
+	result="$1"
+	path="$STATE_DIR/.runtime/update-history.jsonl"
+	tmp="$path.tmp.$$"
+	started="$(task_started_at)"
+	task_id="$(jsonfilter -i "$TASK_STATUS" -e '@.task_id' 2>/dev/null | sed -n 's/^one-click\.\([0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')"
+	finished="$(now_epoch)"
+	case "$started" in ''|*[!0-9]*) return 1 ;; esac
+	outcome="$(jsonfilter -i "$result" -e '@.outcome' 2>/dev/null)"
+	case "$outcome" in updated|unchanged|warnings|failed_recovered|attention_required) ;; *) outcome=failed ;; esac
+	strategy="$(jsonfilter -i "$result" -e '@.strategy' 2>/dev/null)"
+	case "$strategy" in hot_reload|process_restart|none) ;; *) strategy=unknown ;; esac
+	phase="$(cat "$TASK_STATUS.phase" 2>/dev/null || true)"
+	case "$phase" in luci|core|mihomo|dashboard|subscription|policy|validating|applying|verifying) ;; *) phase=preparing ;; esac
+	code="$(jsonfilter -i "$result" -e '@.code' 2>/dev/null)"
+	case "$code" in *[!a-zA-Z0-9_]*) code=unknown ;; esac
+	case "$code" in task_cancelled) outcome=cancelled ;; task_interrupted) outcome=interrupted ;; esac
+	mkdir -p "$STATE_DIR/.runtime" || return 1
+	(
+		umask 077
+		{
+			printf '{"id":"%s","started":%s,"completed":%s,"outcome":"%s","strategy":"%s","phase":"%s","code":"%.80s"}\n' "$task_id" "$started" "$finished" "$outcome" "$strategy" "$phase" "$code"
+			if [ -f "$path" ]; then
+				awk -v prefix='{"id":"'"$task_id"'","started":'"$started"',' 'index($0,prefix)!=1 { print; if (++n==9) exit }' "$path"
+			fi
+		} > "$tmp" && mv "$tmp" "$path"
+	)
+}
+
+one_click_update_history() {
+	local path
+	path="$STATE_DIR/.runtime/update-history.jsonl"
+	printf '{"ok":true,"entries":['
+	if [ -f "$path" ]; then
+		awk 'NR>1 {printf ","} {printf "%s",$0}' "$path"
+	fi
+	printf ']}\n'
+}
+
+one_click_phase() {
+	printf '%s\n' "$2" > "$1/update-phase"
+	if [ -n "${ONE_CLICK_PHASE_RECORD:-}" ]; then
+		printf '%s\n' "$2" > "$ONE_CLICK_PHASE_RECORD"
+	fi
+	log_line "一键更新：阶段 $2"
+}
+
 start_one_click_update() {
 	local result rc bg_pid payload task_id
 	clear_stale_lock
-	if [ -d "$LOCK_DIR" ]; then
+	if [ -d "$LOCK_DIR" ] || task_pid_alive; then
 		printf '{"ok":true,"started":false,"running":true,"summary":"另一个 localClash 任务正在运行。"}\n'
 		return 0
 	fi
@@ -3515,14 +3592,24 @@ start_one_click_update() {
 	write_task_running "一键更新任务正在运行。" "one_click_update" "$task_id"
 	log_line "一键更新：已加入后台任务队列"
 	(
-		result="$("$0" call one_click_update_run 2>>"$LOG")"
+		rm -f "$TASK_STATUS.phase"
+		result="$(ONE_CLICK_PHASE_RECORD="$TASK_STATUS.phase" "$0" call one_click_update_run 2>>"$LOG")"
 		rc=$?
 		if [ -z "$result" ]; then
 			result='{"ok":false,"code":"empty_task_result","message":"一键更新任务没有产生 JSON 结果。","details":{},"next_actions":[]}'
 		fi
 		printf '%s\n' "$result" > "$TASK_RESULT"
+		case "$rc:$(jsonfilter -i "$TASK_RESULT" -e '@.ok' 2>/dev/null)" in
+			0:true) ;;
+			*:false) [ "$rc" -ne 0 ] || rc=1 ;;
+			*)
+				rc=1
+				result='{"ok":false,"code":"invalid_task_result","message":"更新任务返回的数据无效，请核对运行时状态。"}'
+				printf '%s\n' "$result" > "$TASK_RESULT"
+				;;
+		esac
 		write_task_done "$rc" "$result"
-		rm -f "$TASK_INPUT" "$TASK_PID"
+		rm -f "$TASK_INPUT" "$TASK_PID" "$TASK_STATUS.phase"
 		luci_schedule_rpcd_reload
 	) >/dev/null 2>&1 &
 	bg_pid="$!"
@@ -3550,6 +3637,13 @@ one_click_update_failure_reconcile() {
 			return 1
 			;;
 	esac
+	if [ "$runtime_was_running" = true ] && [ "$takeover_was_effective" = false ]; then
+		if ! call_takeover status --json > "$status_file" || [ "$(jsonfilter -i "$status_file" -e '@.status.runtime_running' 2>/dev/null)" != true ] || [ "$(jsonfilter -i "$status_file" -e '@.status.effective' 2>/dev/null)" != false ]; then
+			fail "runtime_not_recovered" "无法确认原运行时仍在运行且接管未启用。"
+			rm -rf "$tmpdir"
+			return 1
+		fi
+	fi
 	if [ "$takeover_was_effective" != "true" ]; then
 		printf '{"ok":true,"attempted":false,"action":"not_required","summary":"更新前网络接管未启用，无需执行失败恢复。"}\n'
 		rm -rf "$tmpdir"
@@ -3665,7 +3759,7 @@ one_click_update_failure_result() {
 			"$(json_escape "$cause_code")" "$(json_escape "$cause_message")" "$cause" "$recovery"
 		return 0
 	fi
-	printf '{"ok":false,"changed":true,"outcome":"attention_required","code":"one_click_update_recovery_failed","message":"一键更新失败，且无法恢复更新前的网络接管状态。","cause":%s,"recovery":%s,"next_actions":["查看网络接管日志并手动应用接管。"]}\n' \
+	printf '{"ok":false,"changed":true,"outcome":"attention_required","code":"one_click_update_recovery_failed","message":"一键更新失败，且无法恢复更新前的网络接管状态。","cause":%s,"recovery":%s,"next_actions":["检查运行时和网络接管状态，按原有设置恢复。"]}\n' \
 		"$cause" "${recovery:-null}"
 }
 
@@ -3799,6 +3893,7 @@ one_click_update_run() {
 		fi
 		[ "$runtime_was_running" != true ] || prefer_mihomo_update=1
 		log_line "一键更新：准备阶段开始，当前运行时保持不动"
+		one_click_phase "$tmpdir" luci
 		if ! run_with_heartbeat "一键更新：正在更新 LuCI 界面" "$tmpdir/luci.json" luci_update; then
 			log_line "一键更新：LuCI 更新失败"
 			cat "$tmpdir/luci.json"
@@ -3834,7 +3929,7 @@ one_click_update_run() {
 }
 
 one_click_update_continue() {
-	local tmpdir runtime_was_running takeover_was_effective profile_mode result_file recovery_file rc recovery_rc mihomo_update_failed mihomo_stage_dir
+	local tmpdir runtime_was_running takeover_was_effective profile_mode result_file recovery_file rc recovery_rc mihomo_update_failed mihomo_stage_dir mihomo_candidate=""
 	tmpdir="$1"
 	runtime_was_running="$3"
 	takeover_was_effective="$4"
@@ -3850,6 +3945,15 @@ one_click_update_continue() {
 		rc=$?
 	fi
 	if [ -n "$mihomo_stage_dir" ]; then
+		# Only a staged, uncommitted binary may survive a later failure. Core
+		# must re-resolve the upstream checksum and run config-test on retry.
+		if [ "$rc" -ne 0 ] && [ -f "$mihomo_candidate" ] && [ ! -L "$mihomo_candidate" ]; then
+			case "$mihomo_candidate" in
+				"$mihomo_stage_dir"/.mihomo-update-*/lc-mihomo-*)
+					mv -f "$mihomo_candidate" "$STATE_DIR/.runtime/one-click-retry" || log_line "无法保留重试材料"
+					;;
+			esac
+		fi
 		rm -rf "$mihomo_stage_dir"
 	fi
 	if [ "$rc" -eq 0 ] || [ "$mihomo_update_failed" = "true" ]; then
@@ -3868,13 +3972,21 @@ one_click_update_continue() {
 }
 
 one_click_update_continue_execute() {
-	local tmpdir sync_default_policy runtime_was_running takeover_was_effective profile_mode subscription_ready subscription_refresh_json policy_template_sync_json custom_sites_preservation custom_sites_before_fields custom_sites_after_fields mihomo_changed mihomo_candidate dashboard_changed runtime_recovered takeover_recovered mcp_healthy current_mode current_core commit_strategy software_checkpoint_json material_checkpoint_json warnings_json warning_text completion_summary
+	local proof pending already_applied any_changed subscription_changed outcome core_changed luci_changed policy_changed component warning_list warning_body
+	local tmpdir sync_default_policy runtime_was_running takeover_was_effective profile_mode subscription_ready subscription_refresh_json policy_template_sync_json custom_sites_preservation custom_sites_before_fields custom_sites_after_fields mihomo_changed dashboard_changed runtime_recovered takeover_recovered mcp_healthy current_mode current_core commit_strategy software_checkpoint_json material_checkpoint_json warnings_json completion_summary
 	tmpdir="$1"
 	sync_default_policy="$2"
 	runtime_was_running="$3"
 	takeover_was_effective="$4"
 	profile_mode="$5"
 
+	commit_strategy=none
+	pending=false
+	if [ -s "$tmpdir/takeover-before.json" ] && [ "$(jsonfilter -i "$tmpdir/takeover-before.json" -e '@.status.core_switch_pending' 2>/dev/null)" = true ]; then
+		pending=true
+		log_line "一键更新：已选择另一核心，计划在验证后重启进程"
+	fi
+	already_applied=false
 	subscription_ready=false
 	subscription_refresh_json='null'
 	warnings_json='[]'
@@ -3888,6 +4000,7 @@ one_click_update_continue_execute() {
 	software_checkpoint_json='{"ok":true,"changed":false,"skipped":true,"summary":"更新前运行时未运行，跳过 Mihomo 软件切换。"}'
 	material_checkpoint_json='{"ok":true,"changed":false,"skipped":true,"summary":"尚未执行订阅和配置材料切换。"}'
 
+	one_click_phase "$tmpdir" core
 	if ! run_with_heartbeat "一键更新：正在更新 localClash 核心" "$tmpdir/core.json" bootstrap_core; then
 		log_line "一键更新：localClash 核心更新失败"
 		cat "$tmpdir/core.json"
@@ -3925,6 +4038,7 @@ one_click_update_continue_execute() {
 	fi
 	# Core bounds the whole component update and stalled transfers. A progressing
 	# archive may outlast the ordinary helper step; retain explicit operator limits.
+	one_click_phase "$tmpdir" mihomo
 	if ! run_with_heartbeat_timeout "${LOCALCLASH_TASK_STEP_TIMEOUT:-0}" "一键更新：正在更新 Mihomo 核心" "$tmpdir/mihomo.json" call_core component update mihomo "$@" --json; then
 		# No Mihomo runtime switch has occurred. Do not test or restart the
 		# existing on-disk core, or enter takeover recovery after this failure.
@@ -3950,6 +4064,7 @@ one_click_update_continue_execute() {
 	fi
 	log_line "一键更新：Mihomo 核心材料已准备；运行时切换延后到所有材料验证完成后"
 
+	one_click_phase "$tmpdir" dashboard
 	if ! run_with_heartbeat "一键更新：正在更新 Dashboard" "$tmpdir/dashboard.json" call_core component update dashboard --json; then
 		log_line "一键更新：Dashboard 更新失败"
 		cat "$tmpdir/dashboard.json"
@@ -3962,6 +4077,7 @@ one_click_update_continue_execute() {
 		return 1
 	}
 
+	one_click_phase "$tmpdir" subscription
 	log_line "一键更新：检查已保存订阅"
 	if ! call_core subscription status --json > "$tmpdir/subscription-status.json"; then
 		log_line "一键更新：订阅状态读取失败"
@@ -3992,6 +4108,7 @@ one_click_update_continue_execute() {
 	fi
 
 	if [ "$subscription_ready" = "true" ] && [ "$sync_default_policy" = "true" ]; then
+		one_click_phase "$tmpdir" policy
 		log_line "一键更新：准备同步最新默认策略"
 		if ! call_core custom-sites list --json > "$tmpdir/custom-sites-before.json"; then
 			log_line "一键更新：无法读取同步前的用户自定义网站列表"
@@ -4070,18 +4187,12 @@ JSON
 	fi
 
 	# Older cores complete the subscription transaction without publishing intermediate progress.
-	printf '%s\n' validating > "$tmpdir/update-phase"
-	warning_text="$(jsonfilter -s "$subscription_refresh_json" -e '@.warnings[*]' 2>/dev/null || true)"
-	if [ -n "$warning_text" ]; then
-		warnings_json="$(jsonfilter -s "$subscription_refresh_json" -e '@.warnings')" || {
-			fail "subscription_warnings_invalid" "无法读取订阅刷新警告。"
-			rm -rf "$tmpdir"
-			return 1
-		}
-		completion_summary='一键更新已完成，但有警告。'
-		log_line "一键更新：警告：$warning_text"
+	one_click_phase "$tmpdir" validating
+	proof=""
+	if [ -s "$tmpdir/policy-template-sync.json" ]; then
+		proof="$(jsonfilter -i "$tmpdir/policy-template-sync.json" -e '@.status.validation.materials_sha256' 2>/dev/null || true)"
 	fi
-	if [ "$subscription_ready" = "true" ]; then
+	if [ -z "$proof" ] && { [ "$pending" = true ] || [ "$subscription_ready" = true ]; }; then
 		if ! run_with_heartbeat "一键更新：正在生成 Mihomo 配置" "$tmpdir/render.json" call_core config render --json; then
 			log_line "一键更新：配置生成失败"
 			cat "$tmpdir/render.json"
@@ -4092,10 +4203,10 @@ JSON
 
 	if [ "$runtime_was_running" = "true" ] || [ "$subscription_ready" = "true" ]; then
 		set --
-		if [ -s "$tmpdir/policy-template-sync.json" ] && [ -n "$(jsonfilter -i "$tmpdir/policy-template-sync.json" -e '@.status.validation.materials_sha256' 2>/dev/null)" ]; then
+		if [ -n "$proof" ]; then
 			set -- --reuse-from "$tmpdir/policy-template-sync.json"
 		fi
-		if ! LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat "一键更新：正在验证最终 Mihomo 材料" "$tmpdir/config-test.json" call_core mihomo config-test "$@" --json; then
+		if ! LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat "一键更新：正在验证最终 Mihomo 材料" "$tmpdir/config-test.json" call_core mihomo config-test "$@" --json; then
 			log_line "一键更新：最终 Mihomo 材料验证失败；运行时尚未切换"
 			cat "$tmpdir/config-test.json"
 			rm -rf "$tmpdir"
@@ -4103,13 +4214,23 @@ JSON
 		fi
 	fi
 
-	if [ "$runtime_was_running" = "true" ] && { [ "$mihomo_changed" = "true" ] || [ "$subscription_ready" = "true" ]; }; then
-		if [ "$mihomo_changed" = "true" ]; then
+	if [ -s "$tmpdir/config-test.json" ] && [ "$(jsonfilter -i "$tmpdir/config-test.json" -e '@.already_applied' 2>/dev/null)" = true ]; then
+		already_applied=true
+	fi
+	if [ "$runtime_was_running" = true ] && { [ "$mihomo_changed" = true ] || [ "$pending" = true ] || { [ "$subscription_ready" = true ] && [ "$already_applied" != true ]; }; }; then
+		if [ "$mihomo_changed" = true ] || [ "$pending" = true ]; then
 			commit_strategy=process_restart
 		else
 			commit_strategy=hot_reload
 		fi
-		printf '%s\n' applying > "$tmpdir/update-phase"
+		if [ "$(task_name)" = one_click_update ] && task_status_running; then
+			write_task_noncancellable "正在切换运行时并验证网络接管。" || {
+				fail "task_status_write_failed" "无法记录运行时切换阶段，已停止提交。"
+				rm -rf "$tmpdir"
+				return 1
+			}
+		fi
+		one_click_phase "$tmpdir" applying
 		if ! run_with_heartbeat "一键更新：正在批量提交已验证材料" "$tmpdir/batch-checkpoint.json" runtime_restart_continuity_run "$commit_strategy" "$takeover_was_effective" "$profile_mode" one_click_update_batch "$mihomo_candidate"; then
 			log_line "一键更新：批量材料提交失败"
 			cat "$tmpdir/batch-checkpoint.json"
@@ -4126,7 +4247,7 @@ JSON
 			rm -rf "$tmpdir"
 			return 1
 		}
-		if [ "$mihomo_changed" = "true" ]; then
+		if [ "$commit_strategy" = process_restart ]; then
 			software_checkpoint_json="$(cat "$tmpdir/batch-checkpoint.json")"
 		else
 			software_checkpoint_json='{"ok":true,"changed":false,"skipped":true,"summary":"Mihomo 核心没有变更。"}'
@@ -4153,6 +4274,19 @@ JSON
 			return 1
 		}
 		software_checkpoint_json='{"ok":true,"changed":false,"skipped":true,"summary":"Mihomo 核心未切换；现有运行时和网络接管状态已读回。","config_validation":'"$(cat "$tmpdir/config-test.json")"',"after":{"runtime_running":'"$runtime_recovered"',"takeover_effective":'"$takeover_recovered"'}}'
+		if [ "$runtime_recovered" != true ]; then
+			fail "runtime_not_running" "更新前正在运行的 Mihomo 已停止，请检查运行时。"
+			rm -rf "$tmpdir"
+			return 1
+		fi
+		if [ "$(jsonfilter -i "$tmpdir/batch-existing-status.json" -e '@.status.core_switch_pending' 2>/dev/null)" = true ]; then
+			fail "core_switch_not_applied" "更新过程中所选核心已变化，请重新检查。"
+			rm -rf "$tmpdir"
+			return 1
+		fi
+		if [ "$subscription_ready" = true ]; then
+			material_checkpoint_json='{"ok":true,"changed":false,"skipped":true,"summary":"已验证配置及线路池与运行中的材料一致。"}'
+		fi
 		log_line "一键更新：所有材料已完成，Mihomo 无需重启"
 	else
 		if [ "$mihomo_changed" = "true" ]; then
@@ -4181,6 +4315,7 @@ JSON
 		log_line "一键更新：网络接管保持未启用"
 	fi
 
+	one_click_phase "$tmpdir" verifying
 	if ! service_status > "$tmpdir/mcp-service-final.json"; then
 		log_line "一键更新：最终 MCP 服务状态读取失败"
 		cat "$tmpdir/mcp-service-final.json"
@@ -4199,12 +4334,53 @@ JSON
 		return 1
 	fi
 
+	# Aggregate component warnings without interpreting their contents as shell
+	# or splitting on whitespace. jsonfilter emits each array as JSON.
+	warning_body=""
+	for component in luci core mihomo dashboard subscription-refresh policy-template-sync render batch-checkpoint; do
+		[ -s "$tmpdir/$component.json" ] || continue
+		warning_list="$(jsonfilter -i "$tmpdir/$component.json" -e '@.warnings' 2>/dev/null || true)"
+		case "$warning_list" in
+			\[*\])
+				# jsonfilter emits [ ] for an empty array. BusyBox tr may not
+				# expand character classes, so strip whitespace with sed.
+				warning_list="$(printf '%s' "$warning_list" | sed 's/^\[[[:space:]]*//;s/[[:space:]]*\]$//')"
+				[ -n "$warning_list" ] || continue
+				[ -z "$warning_body" ] || warning_body="$warning_body,"
+				warning_body="$warning_body$warning_list"
+				;;
+		esac
+	done
+	warnings_json="[$warning_body]"
+	luci_changed="$(jsonfilter -i "$tmpdir/luci.json" -e '@.changed' 2>/dev/null)"
+	core_changed="$(jsonfilter -i "$tmpdir/core.json" -e '@.changed' 2>/dev/null)"
+	subscription_changed=false
+	if [ -s "$tmpdir/policy-template-sync.json" ]; then
+		subscription_changed="$(jsonfilter -i "$tmpdir/policy-template-sync.json" -e '@.status.subscription.content_changed' 2>/dev/null || true)"
+	elif [ -s "$tmpdir/subscription-refresh.json" ]; then
+		subscription_changed="$(jsonfilter -i "$tmpdir/subscription-refresh.json" -e '@.status.content_changed' 2>/dev/null || true)"
+	fi
+	policy_changed="$(jsonfilter -i "$tmpdir/policy-template-sync.json" -e '@.status.template.patch_registry.imported' 2>/dev/null || true)"
+	any_changed=false
+	outcome=unchanged
+	completion_summary='检查完成，所有材料均无变化。'
+	if [ "$luci_changed" = true ] || [ "$core_changed" = true ] || [ "$mihomo_changed" = true ] || [ "$dashboard_changed" = true ] || [ "$policy_changed" = true ] || [ "$subscription_changed" = true ] || [ "$commit_strategy" != none ] || { [ "$runtime_was_running" != true ] && [ "$subscription_ready" = true ]; }; then
+		any_changed=true
+		outcome=updated
+		completion_summary='一键更新已完成。'
+	fi
+	if [ -n "$warning_body" ]; then
+		outcome=warnings
+		completion_summary='一键更新已完成，但有警告。'
+		log_line "一键更新：警告：$warning_body"
+	fi
 	if ! one_click_update_write_state "$tmpdir" "completed"; then
 		rm -rf "$tmpdir"
 		return 1
 	fi
 	log_line "$completion_summary"
-	printf '{"ok":true,"changed":true,"summary":"%s","warnings":%s,"checkpoints":{"software":%s,"material":%s},"runtime":{"was_running":%s,"recovered":%s},"takeover":{"desired_enabled":%s,"recovered":%s},"luci":%s,"core":%s,"mihomo":%s,"dashboard":%s,"policy_template_sync":%s,"custom_sites_preservation":%s,"subscription":{"configured":%s,"refresh":%s},"mcp_service":%s}\n' \
+	printf '{"ok":true,"changed":%s,"outcome":"%s","strategy":"%s","summary":"%s","warnings":%s,"checkpoints":{"software":%s,"material":%s},"runtime":{"was_running":%s,"recovered":%s},"takeover":{"desired_enabled":%s,"recovered":%s},"luci":%s,"core":%s,"mihomo":%s,"dashboard":%s,"policy_template_sync":%s,"custom_sites_preservation":%s,"subscription":{"configured":%s,"refresh":%s},"mcp_service":%s}\n' \
+		"$any_changed" "$outcome" "$commit_strategy" \
 		"$completion_summary" \
 		"$warnings_json" \
 		"$software_checkpoint_json" \
@@ -5474,7 +5650,7 @@ reset() {
 }
 
 bootstrap_core() {
-	local arch tmpdir manifest binary asset_url asset_sha asset_version tmp_core service_result changed summary
+	local arch tmpdir manifest binary asset_url asset_sha asset_version tmp_core service_result changed summary base_changed=false
 	log_line "核心初始化：开始"
 	if ! command -v jsonfilter >/dev/null 2>&1; then
 		log_line "核心初始化：缺少 jsonfilter"
@@ -5534,21 +5710,26 @@ bootstrap_core() {
 			return 1
 		fi
 	fi
-	service_result="$(service_start)" || {
-		rm -rf "$tmpdir"
-		log_line "核心初始化：MCP 服务启动失败"
-		if [ -n "$service_result" ]; then
-			printf '%s\n' "$service_result"
-		else
-			fail "service_start_failed" "localClash 核心已安装，但 MCP 服务无法启动。"
-		fi
-		return 1
-	}
+	if [ "$changed" = false ] && service_status > "$tmpdir/existing-service.json" && [ "$(jsonfilter -i "$tmpdir/existing-service.json" -e '@.mcp.healthy' 2>/dev/null)" = true ]; then
+		log_line "核心初始化：MCP 已健康，保持当前进程"
+	else
+		service_result="$(service_start)" || {
+			rm -rf "$tmpdir"
+			log_line "核心初始化：MCP 服务启动失败"
+			if [ -n "$service_result" ]; then
+				printf '%s\n' "$service_result"
+			else
+				fail "service_start_failed" "localClash 核心已安装，但 MCP 服务无法启动。"
+			fi
+			return 1
+		}
+	fi
 	if ! install_base_assets "$manifest" "$tmpdir"; then
 		rm -rf "$tmpdir"
 		return 1
 	fi
 	rm -rf "$tmpdir"
+	[ "$base_changed" != true ] || changed=true
 	log_line "$summary ${asset_version}（${arch}）"
 	ok "\"changed\":$changed,\"summary\":\"$summary\",\"core\":{\"installed\":true,\"path\":\"$CORE\",\"version\":\"$(json_escape "$asset_version")\",\"arch\":\"$arch\"}"
 }
@@ -5569,7 +5750,8 @@ install_base_assets() {
 		return 1
 	fi
 	assets_changed="$(jsonfilter -i "$output" -e '@.changed' 2>/dev/null || true)"
-	if [ -x "$POOL_SCHEDULER_SERVICE" ] && [ "$(pool_schedule_config_value enabled 0)" = 1 ]; then
+	[ "$assets_changed" != true ] || base_changed=true
+	if [ "$assets_changed" != false ] && [ -x "$POOL_SCHEDULER_SERVICE" ] && [ "$(pool_schedule_config_value enabled 0)" = 1 ]; then
 		if ! pool_schedule_service_apply 1 >/dev/null 2>&1; then
 			rm -f "$output"
 			fail "pool_scheduler_restart_failed" "基础文件已更新，但线路池定时更新服务重启失败。"
@@ -5624,7 +5806,7 @@ bootstrap_task_status() {
 					dir="$(one_click_update_state_dir "$owner")"
 					phase="$(cat "$dir/update-phase" 2>/dev/null)"
 					case "$phase" in
-						pools|validating|applying)
+						luci|core|mihomo|dashboard|subscription|policy|pools|validating|applying|verifying)
 							sed '/^{"ok":true,"running":true,.*"task":"one_click_update",/s/}$/,"update_phase":"'"$phase"'"}/' "$TASK_STATUS"
 							return 0
 							;;
@@ -6574,6 +6756,7 @@ case "$method" in
   "component_update_async": { "component": "localclash" },
   "one_click_update": { "sync_default_policy": false },
   "one_click_update_preferences": {},
+  "one_click_update_history": {},
   "one_click_update_preferences_set": { "sync_default_policy": false },
   "update_checks_start": {},
   "update_checks_status": { "run_id": "" },
@@ -6647,6 +6830,7 @@ JSON
 	component_update_run) component_update_run ;;
 	one_click_update) start_one_click_update ;;
 	one_click_update_preferences) one_click_update_preferences ;;
+	one_click_update_history) one_click_update_history ;;
 	one_click_update_preferences_set) one_click_update_preferences_set ;;
 	one_click_update_run) with_lock one_click_update_run ;;
 	one_click_update_resume) one_click_update_resume ;;
