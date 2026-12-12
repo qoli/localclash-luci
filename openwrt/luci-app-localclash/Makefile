@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-localclash
-PKG_VERSION:=0.112
-PKG_RELEASE:=5
+PKG_VERSION:=0.113
+PKG_RELEASE:=1
 PKGARCH:=all
 PKG_LICENSE:=MIT
 
