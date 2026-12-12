@@ -32,9 +32,10 @@ MCP_HELP="/usr/share/localclash/mcp-help.txt"
 MANIFEST_URL="${LOCALCLASH_RELEASE_MANIFEST:-https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json}"
 LUCI_RELEASE_API="${LOCALCLASH_LUCI_RELEASE_API:-https://api.github.com/repos/qoli/localclash-luci/releases/latest}"
 GITHUB_MIRROR="${LOCALCLASH_GITHUB_MIRROR:-auto}"
-GITHUB_RELEASE_MIRRORS="${LOCALCLASH_GITHUB_RELEASE_MIRRORS:-https://gh-proxy.com/https://github.com https://proxy.vvvv.ee/https://github.com https://cors.isteed.cc/https://github.com https://gh.ddlc.top/https://github.com https://gh.xmly.dev/https://github.com https://ghproxy.net/https://github.com https://ghfast.top/https://github.com}"
-GITHUB_API_MIRRORS="${LOCALCLASH_GITHUB_API_MIRRORS:-https://gh-proxy.com/https://api.github.com https://proxy.vvvv.ee/https://api.github.com}"
-GITHUB_RAW_MIRRORS="${LOCALCLASH_GITHUB_RAW_MIRRORS:-https://gh-proxy.com/https://raw.githubusercontent.com https://proxy.vvvv.ee/https://raw.githubusercontent.com https://cors.isteed.cc/https://raw.githubusercontent.com https://gh.ddlc.top/https://raw.githubusercontent.com https://gh.xmly.dev/https://raw.githubusercontent.com https://ghproxy.net/https://raw.githubusercontent.com https://ghfast.top/https://raw.githubusercontent.com https://fastly.jsdelivr.net/gh}"
+# Generated from localClash/internal/updatehttp/mirrors.conf with scripts/sync-github-mirrors.py.
+GITHUB_RELEASE_MIRRORS="${LOCALCLASH_GITHUB_RELEASE_MIRRORS:-https://gh-proxy.com/https://github.com https://gh-proxy.org/https://github.com https://ghproxy.vip/https://github.com https://ghfast.top/https://github.com https://proxy.vvvv.ee/https://github.com}"
+GITHUB_API_MIRRORS="${LOCALCLASH_GITHUB_API_MIRRORS:-https://gh-proxy.com/https://api.github.com https://gh-proxy.org/https://api.github.com https://proxy.vvvv.ee/https://api.github.com https://v4.gh-proxy.org/https://api.github.com}"
+GITHUB_RAW_MIRRORS="${LOCALCLASH_GITHUB_RAW_MIRRORS:-https://gh-proxy.com/https://raw.githubusercontent.com https://gh-proxy.org/https://raw.githubusercontent.com https://ghproxy.vip/https://raw.githubusercontent.com https://fastly.jsdelivr.net/gh https://proxy.vvvv.ee/https://raw.githubusercontent.com}"
 FETCH_TIMEOUT="${LOCALCLASH_FETCH_TIMEOUT:-120}"
 TASK_STEP_TIMEOUT="${LOCALCLASH_TASK_STEP_TIMEOUT:-240}"
 TASK_HEARTBEAT_INTERVAL="${LOCALCLASH_TASK_HEARTBEAT_INTERVAL:-5}"
@@ -690,7 +691,7 @@ read_core_check_manifest() {
 	asset_url="$(jsonfilter -i "$manifest" -e "@.assets[@.arch=\"$arch\"].url" 2>/dev/null)"
 	asset_sha="$(jsonfilter -i "$manifest" -e "@.assets[@.arch=\"$arch\"].sha256" 2>/dev/null)"
 	asset_version="$(jsonfilter -i "$manifest" -e "@.version" 2>/dev/null)"
-	if [ -z "$asset_url" ] || [ -z "$asset_sha" ]; then
+	if [ -z "$asset_url" ] || ! valid_sha256 "$asset_sha"; then
 		fail "manifest_asset_missing" "Release 清单中没有匹配此路由器的 Linux 二进制文件。"
 		return 1
 	fi
@@ -852,7 +853,7 @@ luci_update() {
 	sha_file="$tmpdir/luci-app-localclash.sha256"
 	install_log="$tmpdir/install.log"
 	log_line "LuCI 更新：正在读取最新 Release"
-	if ! luci_update_retry "读取最新 Release" fetch_url "$LUCI_RELEASE_API" "$release"; then
+	if ! luci_update_retry "读取最新 Release" fetch_url "$LUCI_RELEASE_API" "$release" "$manager"; then
 		rm -rf "$tmpdir"
 		fail "luci_release_download_failed" "无法读取 localclash-luci 最新 Release。"
 		return 1
@@ -1507,7 +1508,7 @@ run_with_heartbeat_timeout() {
 }
 
 fetch_single_url() {
-	local url output downloader stderr_file started completed elapsed rc bytes host line failure_reason timeout remaining
+	local transfer_pid url output downloader stderr_file started completed elapsed rc bytes host line failure_reason timeout remaining
 	url="$1"
 	output="$2"
 	host="$(download_url_host "$url")"
@@ -1525,6 +1526,8 @@ fetch_single_url() {
 	rm -f "$stderr_file" "$output"
 	if [ "${3:-}" = mihomo ]; then
 		downloader=mihomo_proxy
+	elif [ -n "${github_transfer:-}" ] && command -v curl >/dev/null 2>&1; then
+		downloader=curl
 	elif [ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${all_proxy:-}${ALL_PROXY:-}" ] && command -v curl >/dev/null 2>&1; then
 		# curl supports HTTPS downloads through the configured HTTP proxy.
 		downloader="curl"
@@ -1540,7 +1543,13 @@ fetch_single_url() {
 	fi
 	case "$downloader" in
 		mihomo_proxy) set -- env LOCALCLASH_WORKDIR="$STATE_DIR" "$CORE" update fetch-via-mihomo "$STATE_DIR/.runtime/mihomo/config.yaml" "$url" ;;
-		curl) set -- curl --disable --max-time "$timeout" -fsSL "$url" -o "$output" ;;
+		curl)
+			case "${github_transfer:-}" in
+				metadata) set -- curl --disable --connect-timeout 4 --max-time "$timeout" --max-filesize 2097152 -fsSL "$url" -o "$output" ;;
+				asset) set -- curl --disable --connect-timeout 5 --speed-limit 1 --speed-time "$timeout" -fsSL "$url" -o "$output" ;;
+				*) set -- curl --disable --max-time "$timeout" -fsSL "$url" -o "$output" ;;
+			esac
+			;;
 		*) set -- "$downloader" -T "$timeout" -q -O "$output" "$url" ;;
 	esac
 	log_line "下载：开始 downloader=$downloader host=$host timeout=${timeout}s"
@@ -1552,6 +1561,14 @@ fetch_single_url() {
 			: > "$stderr_file"
 			log_line "下载：当前核心未提供 Mihomo 下载入口，使用既有下载路径"
 		fi
+	elif [ "${github_transfer:-}" = metadata ] && [ "$downloader" = curl ]; then
+		# Only metadata workers are cancelled when another source wins.
+		"$@" 2>"$stderr_file" &
+		transfer_pid=$!
+		trap 'kill "$transfer_pid" 2>/dev/null || true; exit 143' TERM
+		rc=0
+		wait "$transfer_pid" || rc=$?
+		trap - TERM
 	else
 		fetch_with_watchdog "$url" "$timeout" "$@" 2>"$stderr_file"
 		rc=$?
@@ -1589,7 +1606,7 @@ fetch_single_url() {
 		if [ "$downloader" = "uclient-fetch" ] && grep -q '^Failed to send request: Operation not permitted$' "$stderr_file" 2>/dev/null; then
 			log_line "下载：诊断 reason=connect_failed detail=uclient-fetch将内部连接错误码1误显示为Operation_not_permitted"
 		fi
-		log_download_dns_context "$host"
+		[ "${github_transfer:-}" = metadata ] || log_download_dns_context "$host"
 		log_line "下载：失败 downloader=$downloader host=$host elapsed=${elapsed}s bytes=$bytes exit_code=$rc"
 	fi
 	rm -f "$stderr_file"
@@ -1649,7 +1666,7 @@ log_download_dns_context() {
 }
 
 fetch_with_watchdog() {
-	local label timeout pid watchdog elapsed delay remaining rc watchdog_dir timeout_marker
+	local label timeout pid watchdog elapsed delay remaining rc watchdog_dir timeout_marker previous bytes
 	label="$1"
 	timeout="$2"
 	shift 2
@@ -1662,6 +1679,7 @@ fetch_with_watchdog() {
 	pid="$!"
 	(
 		elapsed=0
+		previous=0
 		while kill -0 "$pid" 2>/dev/null; do
 			remaining=$((timeout - elapsed))
 			delay=5
@@ -1669,8 +1687,14 @@ fetch_with_watchdog() {
 			sleep "$delay"
 			if kill -0 "$pid" 2>/dev/null; then
 				elapsed=$((elapsed + delay))
+				if [ "${github_transfer:-}" = asset ] && [ -f "$output" ]; then
+					bytes="$(wc -c < "$output" 2>/dev/null || echo 0)"
+					[ "$bytes" -le "$previous" ] || elapsed=0
+					previous=$bytes
+				fi
 				log_line "下载：等待 ${label}（${elapsed}s）"
-				if [ "$elapsed" -ge "$timeout" ]; then
+				if [ "$elapsed" -ge "$timeout" ] || bounded_stage_expired ||
+					{ [ "${github_transfer:-}" = asset ] && [ "$previous" -eq 0 ] && [ "$elapsed" -ge 5 ]; }; then
 					: > "$timeout_marker"
 					log_line "下载：超时 ${label} timeout=${timeout}s"
 					kill "$pid" 2>/dev/null || exit 0
@@ -1694,96 +1718,39 @@ fetch_with_watchdog() {
 	return "$rc"
 }
 
-probe_url_for_mirror() {
-	local kind mirror
-	kind="$1"
-	mirror="$2"
-	case "$kind:$mirror" in
-		release:*)
-			printf '%s/qoli/syncnext-api/main/pass.txt\n' "$(printf '%s' "$mirror" | sed 's#https://github.com#https://raw.githubusercontent.com#')"
-			;;
-		raw:https://fastly.jsdelivr.net/gh)
-			printf 'https://fastly.jsdelivr.net/gh/qoli/syncnext-api@main/pass.txt\n'
-			;;
-		raw:*)
-			printf '%s/qoli/syncnext-api/main/pass.txt\n' "$mirror"
-			;;
+# The cache format is shared with Core. Cached data ranks configured
+# endpoints only; it can never supply a URL or extend the source list.
+mirror_score_path() {
+	printf '%s/%s-%s\n' "$MIRROR_CACHE_DIR" "$1" "$(printf '%s' "$2" | sha256sum | cut -d ' ' -f 1)"
+}
+
+mirror_health() {
+	local path state stamp age
+	[ -d "$MIRROR_CACHE_DIR" ] || return 0
+	path="$(mirror_score_path "$1" "$2")"
+	[ -f "$path" ] && read -r state stamp < "$path" || return 0
+	case "$stamp" in ''|*[!0-9]*) return 0 ;; esac
+	age=$(($(now_epoch) - stamp))
+	[ "$age" -ge 0 ] || return 0
+	case "$state" in
+		ok) [ "$age" -ge 600 ] || printf 'ok\n' ;;
+		bad) [ "$age" -ge 120 ] || printf 'bad\n' ;;
 	esac
 }
 
-mirror_probe_ok() {
-	local kind mirror probe tmp body
-	kind="$1"
-	mirror="$2"
-	probe="$(probe_url_for_mirror "$kind" "$mirror")"
-	tmp="/tmp/localclash-mirror-probe.$$"
-	rm -f "$tmp"
-	log_line "下载：探测 $kind 镜像 $mirror"
-	if ! fetch_single_url "$probe" "$tmp"; then
-		rm -f "$tmp"
-		return 1
+record_mirror_health() {
+	local kind base path tmp
+	kind="$(github_url_kind "$1")"
+	[ -n "$kind" ] || return 0
+	if [ "$1" = "$2" ]; then
+		base="https://$(download_url_host "$1")"
+	else
+		base="$(candidate_mirror_for_kind "$kind" "$2")" || return 0
 	fi
-	body="$(tr -d '\r\n' < "$tmp" 2>/dev/null)"
-	rm -f "$tmp"
-	[ "$body" = "pass" ]
-}
-
-select_github_mirror() {
-	local kind mirrors mirror cache
-	kind="$1"
-	mirrors="$2"
-	mkdir -p "$MIRROR_CACHE_DIR"
-	cache="$MIRROR_CACHE_DIR/$kind"
-
-	if [ -f "$cache" ]; then
-		mirror="$(cat "$cache")"
-		if [ -n "$mirror" ]; then
-			printf '%s\n' "$mirror"
-			return 0
-		fi
-	fi
-
-	# The API is checked with the requested release JSON. Quick checks also
-	# use real metadata instead of spending their RPC deadline on preflights.
-	[ "$kind" != api ] && [ "${3:-}" != update_check ] || return 1
-	for mirror in $mirrors; do
-		if mirror_probe_ok "$kind" "$mirror"; then
-			printf '%s\n' "$mirror" > "$cache"
-			log_line "下载：已选择 $kind 镜像 $mirror"
-			printf '%s\n' "$mirror"
-			return 0
-		fi
-	done
-
-	rm -f "$cache"
-	return 1
-}
-
-cache_github_mirror() {
-	local kind mirror cache current
-	kind="$1"
-	mirror="$2"
-	[ -n "$mirror" ] || return 0
-	mkdir -p "$MIRROR_CACHE_DIR"
-	cache="$MIRROR_CACHE_DIR/$kind"
-	current="$(cat "$cache" 2>/dev/null || true)"
-	if [ "$current" != "$mirror" ]; then
-		printf '%s\n' "$mirror" > "$cache"
-		log_line "下载：已确认 $kind 镜像 $mirror"
-	fi
-}
-
-invalidate_github_mirror() {
-	local kind mirror cache current
-	kind="$1"
-	mirror="$2"
-	[ -n "$mirror" ] || return 0
-	cache="$MIRROR_CACHE_DIR/$kind"
-	current="$(cat "$cache" 2>/dev/null || true)"
-	if [ "$current" = "$mirror" ]; then
-		rm -f "$cache"
-		log_line "下载：已丢弃 $kind 镜像 $mirror"
-	fi
+	mkdir -p "$MIRROR_CACHE_DIR" || return 0
+	path="$(mirror_score_path "$kind" "$base")"
+	tmp="$(mktemp "$MIRROR_CACHE_DIR/.health.XXXXXX")" || return 0
+	printf '%s %s\n' "$3" "$(now_epoch)" > "$tmp" && mv "$tmp" "$path" || rm -f "$tmp"
 }
 
 github_url_kind() {
@@ -1815,25 +1782,8 @@ candidate_mirror_for_kind() {
 	return 1
 }
 
-note_github_candidate_success() {
-	local url candidate kind mirror
-	url="$1"
-	candidate="$2"
-	kind="$(github_url_kind "$url")"
-	[ -n "$kind" ] || return 0
-	mirror="$(candidate_mirror_for_kind "$kind" "$candidate" || true)"
-	cache_github_mirror "$kind" "$mirror"
-}
-
-note_github_candidate_failure() {
-	local url candidate kind mirror
-	url="$1"
-	candidate="$2"
-	kind="$(github_url_kind "$url")"
-	[ -n "$kind" ] || return 0
-	mirror="$(candidate_mirror_for_kind "$kind" "$candidate" || true)"
-	invalidate_github_mirror "$kind" "$mirror"
-}
+note_github_candidate_success() { record_mirror_health "$1" "$2" ok; }
+note_github_candidate_failure() { record_mirror_health "$1" "$2" bad; }
 
 raw_github_to_jsdelivr() {
 	local rest owner repo branch path
@@ -1845,60 +1795,44 @@ raw_github_to_jsdelivr() {
 	branch="${rest%%/*}"
 	path="${rest#*/}"
 	if [ -n "$owner" ] && [ -n "$repo" ] && [ -n "$branch" ] && [ -n "$path" ]; then
-		printf 'https://fastly.jsdelivr.net/gh/%s/%s@%s/%s\n' "$owner" "$repo" "$branch" "$path"
+		printf '%s/%s/%s@%s/%s\n' "$2" "$owner" "$repo" "$branch" "$path"
 	fi
 }
 
 github_download_candidates() {
-	local url mirror selected mode
+	local url mode kind mirrors origin base candidate good normal bad
 	url="$1"
 	mode="${2:-}"
 	case "$GITHUB_MIRROR" in
-		0|off|false|direct|none)
-			printf '%s\n' "$url"
-			return 0
-			;;
+		0|off|false|direct|none) printf '%s\n' "$url"; return 0 ;;
 	esac
-
-	[ "$mode" != update_check ] || printf '%s\n' "$url"
-	case "$url" in
-		https://github.com/*)
-			selected="$(select_github_mirror release "$GITHUB_RELEASE_MIRRORS" "$mode" 2>/dev/null || true)"
-			if [ -n "$selected" ]; then
-				printf '%s%s\n' "$selected" "${url#https://github.com}"
-			fi
-			for mirror in $GITHUB_RELEASE_MIRRORS; do
-				[ "$mirror" = "$selected" ] || printf '%s%s\n' "$mirror" "${url#https://github.com}"
-			done
-			;;
-		https://api.github.com/*)
-			selected="$(select_github_mirror api "$GITHUB_API_MIRRORS" "$mode" 2>/dev/null || true)"
-			if [ -n "$selected" ]; then
-				printf '%s%s\n' "$selected" "${url#https://api.github.com}"
-			fi
-			for mirror in $GITHUB_API_MIRRORS; do
-				[ "$mirror" = "$selected" ] || printf '%s%s\n' "$mirror" "${url#https://api.github.com}"
-			done
-			;;
-		https://raw.githubusercontent.com/*)
-			selected="$(select_github_mirror raw "$GITHUB_RAW_MIRRORS" "$mode" 2>/dev/null || true)"
-			if [ -n "$selected" ]; then
-				case "$selected" in
-					https://fastly.jsdelivr.net/gh) raw_github_to_jsdelivr "$url" ;;
-					*) printf '%s%s\n' "$selected" "${url#https://raw.githubusercontent.com}" ;;
-				esac
-			fi
-			for mirror in $GITHUB_RAW_MIRRORS; do
-				[ "$mirror" = "$selected" ] && continue
-				case "$mirror" in
-					https://fastly.jsdelivr.net/gh) raw_github_to_jsdelivr "$url" ;;
-					*) printf '%s%s\n' "$mirror" "${url#https://raw.githubusercontent.com}" ;;
-				esac
-			done
-			;;
+	kind="$(github_url_kind "$url")"
+	case "$kind" in
+		release) mirrors="$GITHUB_RELEASE_MIRRORS" ;;
+		api) mirrors="$GITHUB_API_MIRRORS" ;;
+		raw) mirrors="$GITHUB_RAW_MIRRORS" ;;
+		*) printf '%s\n' "$url"; return 0 ;;
 	esac
-
-	[ "$mode" = update_check ] || printf '%s\n' "$url"
+	origin="https://$(download_url_host "$url")"
+	if [ "$mode" = update_check ]; then
+		mirrors="$origin $mirrors"
+	else
+		mirrors="$mirrors $origin"
+	fi
+	good="${3:-}" normal="" bad=""
+	for base in $mirrors; do
+		base="${base%/}"
+		case "$kind:$base" in
+			raw:https://*.jsdelivr.net/gh) candidate="$(raw_github_to_jsdelivr "$url" "$base")" ;;
+			*) candidate="$base${url#"$origin"}" ;;
+		esac
+		case "$(mirror_health "$kind" "$base")" in
+			ok) good="$good $candidate" ;;
+			bad) bad="$bad $candidate" ;;
+			*) normal="$normal $candidate" ;;
+		esac
+	done
+	printf '%s\n' $good $normal $bad | awk '!seen[$0]++'
 }
 
 commit_download_output() {
@@ -1920,32 +1854,95 @@ sha256_expected_from_file() {
 	awk 'NF && $1 ~ /^[0-9A-Fa-f]+$/ && length($1) == 64 {print $1; exit}' "$1" 2>/dev/null | tr 'A-F' 'a-f'
 }
 
-# LuCI XHR defaults to 20s on iStoreOS 24.10 and 60s on other builds.
-# Reserve time for local package/hash checks and the RPC response.
-# Each source gets at most 4s so a stalled endpoint can be retried elsewhere.
-fetch_update_metadata() {
-	local url output reader target candidate bounded_stage_deadline
-	local FETCH_TIMEOUT="$FETCH_TIMEOUT"
-	url="$1"
-	output="$2"
-	reader="$3"
-	target="$4"
-	[ "$FETCH_TIMEOUT" -le 4 ] || FETCH_TIMEOUT=4
-	bounded_stage_deadline=$(( $(now_epoch) + 12 ))
-	for candidate in $(github_download_candidates "$url" update_check); do
-		bounded_stage_expired && break
-		log_line "更新检查：尝试 $candidate"
-		if fetch_single_url "$candidate" "$output"; then
-			if "$reader" "$output" "$target" > "$output.error"; then
-				note_github_candidate_success "$url" "$candidate"
-				return 0
+# Race actual metadata only. Each worker validates its own file, then
+# publishes its slot using an exclusive link. Reap losers before cleanup.
+metadata_batch() {
+	local race reader target slot candidate pids pid active winner file url output
+	race="$1" reader="$2" target="$3" url="$4" output="$5"
+	shift 5
+	pids="" slot=0
+	for candidate in "$@"; do
+		slot=$((slot + 1))
+		file="$race/$slot"
+		printf '%s\n' "$candidate" > "$file.url"
+		(
+			if fetch_single_url "$candidate" "$file" && "$reader" "$file" "$target" > "$file.error"; then
+				printf '%s\n' "$slot" > "$file.valid"
+				ln "$file.valid" "$race/winner" 2>/dev/null || true
+			else
+				: > "$file.failed"
 			fi
-			log_line "更新检查：来源返回的版本或安装包信息无效 host=$(download_url_host "$candidate")"
-		fi
-		note_github_candidate_failure "$url" "$candidate"
+		) </dev/null >/dev/null 2>&1 &
+		pids="$pids $!"
 	done
-	if [ -s "$output.error" ]; then
-		cat "$output.error"
+	while [ ! -s "$race/winner" ] && ! bounded_stage_expired; do
+		active=false
+		for pid in $pids; do
+			if kill -0 "$pid" 2>/dev/null; then active=true; break; fi
+		done
+		[ "$active" = true ] || break
+		sleep 0.1 2>/dev/null || sleep 1
+	done
+	for pid in $pids; do
+		kill "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+	done
+	for file in "$race"/*.failed; do
+		[ -f "$file" ] || continue
+		file="${file%.failed}"
+		candidate="$(cat "$file.url")"
+		note_github_candidate_failure "$url" "$candidate"
+		log_line "下载：元数据请求失败或内容无效 host=$(download_url_host "$candidate")"
+		[ ! -s "$file.error" ] || cp "$file.error" "$output.error"
+	done
+	[ -s "$race/winner" ] || return 1
+	winner="$(cat "$race/winner")"
+	commit_download_output "$race/$winner" "$output" || return 1
+	candidate="$(cat "$race/$winner.url")"
+	note_github_candidate_success "$url" "$candidate"
+	log_line "下载：已验证元数据 host=$(download_url_host "$candidate")"
+}
+
+# Use a four-second ceiling per small request and preserve an earlier
+# parent deadline. The parent reader exports the winning package fields.
+fetch_checked_metadata() {
+	local url output reader target race deadline limit github_transfer
+	local FETCH_TIMEOUT="$FETCH_TIMEOUT" bounded_stage_deadline="${bounded_stage_deadline:-}"
+	url="$1" output="$2" reader="$3" target="$4"
+	github_transfer=metadata
+	[ "$FETCH_TIMEOUT" -le 4 ] || FETCH_TIMEOUT=4
+	deadline=$(( $(now_epoch) + 12 ))
+	if [ -z "$bounded_stage_deadline" ] || [ "$deadline" -lt "$bounded_stage_deadline" ]; then
+		bounded_stage_deadline="$deadline"
+	fi
+	rm -f "$output.error"
+	if fetch_preferred_update "$url" "$output.proxy" && "$reader" "$output.proxy" "$target" > "$output.error"; then
+		commit_download_output "$output.proxy" "$output"
+		return $?
+	fi
+	rm -f "$output.proxy"
+	set -- $(github_download_candidates "$url" update_check)
+	while [ "$#" -gt 0 ] && ! bounded_stage_expired; do
+		race="$(mktemp -d "$output.sources.XXXXXX")" || return 1
+		limit=$#
+		[ "$limit" -le 3 ] || limit=3
+		if metadata_batch "$race" "$reader" "$target" "$url" "$output" "$1" ${2:+"$2"} ${3:+"$3"}; then
+			rm -rf "$race"
+			"$reader" "$output" "$target" > "$output.error"
+			return $?
+		fi
+		rm -rf "$race"
+		shift "$limit"
+	done
+	return 1
+}
+
+fetch_update_metadata() {
+	if fetch_checked_metadata "$1" "$2" "$3" "$4"; then
+		return 0
+	fi
+	if [ -s "$2.error" ]; then
+		cat "$2.error"
 	else
 		fail "$5" "$6"
 	fi
@@ -1957,57 +1954,42 @@ fetch_preferred_update() {
 	fetch_single_url "$1" "$2" mihomo
 }
 
+read_luci_install_release() {
+	local digest sha asset_url asset_version tag
+	read_luci_check_release "$1" "$2" || return 1
+	digest="$(luci_update_asset_digest "$1" "$asset_url")"
+	case "$digest" in
+		""|null) [ -n "$(luci_update_sha_url "$1" "$2")" ] ;;
+		sha256:*) sha="${digest#sha256:}"; valid_sha256 "$sha" ;;
+		*) return 1 ;;
+	esac
+}
+
 fetch_url() {
-	local url output tmp candidate
-	url="$1"
-	output="$2"
-	tmp="$output.download.$$"
-	rm -f "$tmp"
-	if fetch_preferred_update "$url" "$tmp"; then
-		commit_download_output "$tmp" "$output" || return 1
-		[ "${3:-}" != report_source ] || printf '%s\n' "$url"
-		return 0
-	fi
-	for candidate in $(github_download_candidates "$url"); do
-		log_line "下载：尝试 $candidate"
-		if fetch_single_url "$candidate" "$tmp"; then
-			commit_download_output "$tmp" "$output" || return 1
-			note_github_candidate_success "$url" "$candidate"
-			[ "${3:-}" != report_source ] || printf '%s\n' "$candidate"
-			return 0
-		fi
-		note_github_candidate_failure "$url" "$candidate"
-		rm -f "$tmp"
-	done
-	return 1
+	fetch_checked_metadata "$1" "$2" read_luci_install_release "$3"
 }
 
 fetch_url_direct_first() {
 	local url output tmp candidate switched
+	local FETCH_TIMEOUT="$FETCH_TIMEOUT"
+	[ "$FETCH_TIMEOUT" -le 5 ] || FETCH_TIMEOUT=5
 	url="$1"
 	output="$2"
-	if [ "${prefer_mihomo_update:-0}" = 1 ]; then
-		fetch_url "$url" "$output" report_source
-		return $?
-	fi
-	switched=false
 	tmp="$output.download.$$"
-	rm -f "$tmp"
-	log_line "下载：尝试 $url"
-	if fetch_single_url "$url" "$tmp"; then
+	if fetch_preferred_update "$url" "$tmp" && [ -n "$(sha256_expected_from_file "$tmp")" ]; then
 		commit_download_output "$tmp" "$output" || return 1
 		printf '%s\n' "$url"
 		return 0
 	fi
+	switched=false
 	rm -f "$tmp"
-	for candidate in $(github_download_candidates "$url"); do
-		[ "$candidate" = "$url" ] && continue
-		if [ "$switched" = false ]; then
+	for candidate in $(github_download_candidates "$url" update_check); do
+		if [ "$candidate" != "$url" ] && [ "$switched" = false ]; then
 			log_line "下载：正在切换 GitHub 镜像"
 			switched=true
 		fi
 		log_line "下载：尝试 $candidate"
-		if fetch_single_url "$candidate" "$tmp"; then
+		if fetch_single_url "$candidate" "$tmp" && [ -n "$(sha256_expected_from_file "$tmp")" ]; then
 			commit_download_output "$tmp" "$output" || return 1
 			note_github_candidate_success "$url" "$candidate"
 			printf '%s\n' "$candidate"
@@ -2019,92 +2001,37 @@ fetch_url_direct_first() {
 	return 1
 }
 
+valid_sha256() {
+	[ "${#1}" -eq 64 ] || return 1
+	case "$1" in *[!a-fA-F0-9]*) return 1 ;; esac
+}
+
+read_install_manifest() {
+	local asset_url asset_sha asset_version base_url base_sha
+	read_core_check_manifest "$1" "$2" || return 1
+	base_url="$(jsonfilter -i "$1" -e '@.base_assets.url' 2>/dev/null)"
+	base_sha="$(jsonfilter -i "$1" -e '@.base_assets.sha256' 2>/dev/null)"
+	[ -n "$base_url" ] && valid_sha256 "$base_sha"
+}
+
 fetch_manifest() {
-	local url output tmp candidate
-	url="$1"
-	output="$2"
-	tmp="$output.download.$$"
-	rm -f "$tmp"
-	if fetch_preferred_update "$url" "$tmp" && jsonfilter -i "$tmp" -e '@.version' >/dev/null 2>&1; then
-		commit_download_output "$tmp" "$output"
-		return $?
-	fi
-	for candidate in $(github_download_candidates "$url"); do
-		log_line "下载：尝试 $candidate"
-		if fetch_single_url "$candidate" "$tmp"; then
-			if jsonfilter -i "$tmp" -e '@.version' >/dev/null 2>&1; then
-				commit_download_output "$tmp" "$output" || return 1
-				note_github_candidate_success "$url" "$candidate"
-				return 0
-			fi
-			log_line "下载：$candidate 返回的 Release 清单无效"
-			note_github_candidate_failure "$url" "$candidate"
-		else
-			note_github_candidate_failure "$url" "$candidate"
-		fi
-		rm -f "$tmp"
-	done
-	return 1
+	fetch_checked_metadata "$1" "$2" read_install_manifest "$(router_arch)"
 }
 
 fetch_url_verified_direct_first() {
-	local url output expected_sha first_url tmp candidate actual_sha switched
-	url="$1"
-	output="$2"
-	expected_sha="$3"
-	first_url="${4:-$url}"
-	if [ "${prefer_mihomo_update:-0}" = 1 ]; then
-		fetch_url_verified "$url" "$output" "$expected_sha"
-		return $?
-	fi
-	switched=false
-	tmp="$output.download.$$"
-	rm -f "$tmp"
-	if [ "$first_url" != "$url" ]; then
-		log_line "下载：沿用校验文件的来源 $first_url"
-		switched=true
-	fi
-	log_line "下载：尝试 $first_url"
-	if fetch_single_url "$first_url" "$tmp"; then
-		actual_sha="$(sha256sum "$tmp" | cut -d ' ' -f 1)"
-		if [ "$actual_sha" = "$expected_sha" ]; then
-			commit_download_output "$tmp" "$output" || return 1
-			note_github_candidate_success "$url" "$first_url"
-			return 0
-		fi
-		log_line "下载：$first_url 校验和不匹配"
-	fi
-	note_github_candidate_failure "$url" "$first_url"
-	rm -f "$tmp"
-	for candidate in $(github_download_candidates "$url"); do
-		[ "$candidate" = "$first_url" ] && continue
-		if [ "$switched" = false ]; then
-			log_line "下载：正在切换 GitHub 镜像"
-			switched=true
-		fi
-		log_line "下载：尝试 $candidate"
-		if fetch_single_url "$candidate" "$tmp"; then
-			actual_sha="$(sha256sum "$tmp" | cut -d ' ' -f 1)"
-			if [ "$actual_sha" = "$expected_sha" ]; then
-				commit_download_output "$tmp" "$output" || return 1
-				note_github_candidate_success "$url" "$candidate"
-				return 0
-			fi
-			log_line "下载：$candidate 校验和不匹配"
-			note_github_candidate_failure "$url" "$candidate"
-		else
-			note_github_candidate_failure "$url" "$candidate"
-		fi
-		rm -f "$tmp"
-	done
-	return 1
+	fetch_url_verified "$1" "$2" "$3" update_check "${4:-}"
 }
 
 fetch_url_verified() {
-	local url output expected_sha tmp candidate actual_sha
+	local github_transfer=asset
+	local url output expected_sha tmp candidate actual_sha mode first_url
 	url="$1"
 	output="$2"
 	expected_sha="$3"
+	mode="${4:-}"
+	first_url="${5:-}"
+	[ "$first_url" != "$url" ] || first_url=""
+	if [ "${prefer_mihomo_update:-0}" = 1 ]; then mode="" first_url=""; fi
 	tmp="$output.download.$$"
 	rm -f "$tmp"
 	if fetch_preferred_update "$url" "$tmp"; then
@@ -2115,7 +2042,10 @@ fetch_url_verified() {
 		fi
 		log_line "下载：Mihomo 路径返回的文件校验和不匹配"
 	fi
-	for candidate in $(github_download_candidates "$url"); do
+	if [ -n "$first_url" ]; then
+		log_line "下载：沿用校验文件的来源 $first_url"
+	fi
+	for candidate in $(github_download_candidates "$url" "$mode" "$first_url"); do
 		log_line "下载：尝试 $candidate"
 		if fetch_single_url "$candidate" "$tmp"; then
 			actual_sha="$(sha256sum "$tmp" | cut -d ' ' -f 1)"
@@ -2332,7 +2262,7 @@ call_core() {
 		return 1
 	fi
 	workdir="$(resolve_state_dir)" || return 1
-	(cd / && LOCALCLASH_UPDATE_PREFER_MIHOMO="${prefer_mihomo_update:-0}" LOCALCLASH_WORKDIR="$workdir" "$CORE" "$@") 2>>"$LOG"
+	(cd / && LOCALCLASH_MIRROR_CACHE_DIR="$MIRROR_CACHE_DIR" LOCALCLASH_UPDATE_PREFER_MIHOMO="${prefer_mihomo_update:-0}" LOCALCLASH_WORKDIR="$workdir" "$CORE" "$@") 2>>"$LOG"
 }
 
 call_takeover() {

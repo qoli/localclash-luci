@@ -95,7 +95,7 @@ printf '%s\n' "$result" | grep -q '"latest_version":"v0.1.30"' || fail_test "lat
 printf '%s\n' "$result" | grep -q '"relation":"asset_mismatch"' || fail_test "relation mismatch: ${result}"
 printf '%s\n' "$result" | grep -q '"update_available":true' || fail_test "update_available not true: ${result}"
 
-[ "$(cat "$MIRROR_CACHE_DIR/release")" = https://working.test ] || fail_test "unusable manifest cached"
+[ "$(mirror_health release https://working.test)" = ok ] || fail_test "unusable manifest cached"
 [ "$(wc -l < "${tmp_dir}/attempts" | tr -d ' ')" = 3 ] || fail_test "unexpected preflight in update check"
 LOCALCLASH_TEST_ASSET_SHA="$installed_sha"
 result="$(core_update_check)"
@@ -103,17 +103,18 @@ printf '%s\n' "$result" | grep -q '"ok":true' || fail_test "equal check did not 
 printf '%s\n' "$result" | grep -q '"relation":"equal"' || fail_test "equal relation mismatch: ${result}"
 printf '%s\n' "$result" | grep -q '"update_available":false' || fail_test "update_available not false: ${result}"
 
-rm -f "$MIRROR_CACHE_DIR/release"
+rm -f "$MIRROR_CACHE_DIR"/release-*
 echo 100 > "${tmp_dir}/clock"
 now_epoch() { cat "${tmp_dir}/clock"; }
 fetch_single_url() {
-	[ "$FETCH_TIMEOUT" -le 4 ] || fail_test "per-source deadline exceeds 4s"
-	echo $(( $(now_epoch) + FETCH_TIMEOUT )) > "${tmp_dir}/clock"
+	printf '%s %s\n' "$FETCH_TIMEOUT" "$bounded_stage_deadline" >> "$tmp_dir/bounds"
+	echo 112 > "$tmp_dir/clock.${2##*/}"
+	mv "$tmp_dir/clock.${2##*/}" "$tmp_dir/clock"
 	return 124
 }
 GITHUB_RELEASE_MIRRORS="https://a.test https://b.test https://c.test https://d.test https://e.test https://f.test"
 result="$(core_update_check || true)"
-[ "$(now_epoch)" = 112 ] || fail_test "metadata request exceeded total deadline"
+[ "$(wc -l < "$tmp_dir/bounds")" -le 3 ] && [ "$(sort -u "$tmp_dir/bounds")" = '4 112' ] && [ "$(now_epoch)" = 112 ] || fail_test "metadata request exceeded total deadline"
 printf '%s\n' "$result" | grep -q '"code":"manifest_download_failed"' || fail_test "deadline error missing: ${result}"
 
 rm -f "$CORE"

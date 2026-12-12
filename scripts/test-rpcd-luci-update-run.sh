@@ -37,9 +37,8 @@ fail_test() {
 	luci_update_validate_package() { :; }
 	luci_update_install_package() { printf 'installed\n' >> "$TRACE"; }
 	fetch_url() { printf '{}\n' > "$2"; }
-	github_download_candidates() { printf 'https://mirror.example/%s\n%s\n' "$1" "$1"; }
-	note_github_candidate_success() { :; }
-	note_github_candidate_failure() { :; }
+	MIRROR_CACHE_DIR="$tmp_dir/cache"
+	GITHUB_RELEASE_MIRRORS="https://mirror.example/https://github.com"
 	jsonfilter() {
 		case "$4" in
 			'@.tag_name') printf 'v0.90\n' ;;
@@ -130,7 +129,7 @@ export MOCK_SCHEDULER_ENABLED
 : > "$LUCI_RPCD_RELOAD_REQUIRED"
 luci_schedule_rpcd_reload
 for _ in $(seq 1 40); do
-	[ -s "$TRACE" ] && break
+	grep -q "rpcd 已重新加载" "$LOG" 2>/dev/null && [ ! -e "$LUCI_RPCD_RELOAD_REQUIRED" ] && break
 	/bin/sleep 0.05
 done
 grep -qx 'reload' "$TRACE" || fail_test "LuCI update did not use rpcd reload exactly once"

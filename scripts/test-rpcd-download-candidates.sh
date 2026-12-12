@@ -7,6 +7,7 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
 
 unset LOCALCLASH_GITHUB_RELEASE_MIRRORS
+unset LOCALCLASH_GITHUB_API_MIRRORS
 unset LOCALCLASH_GITHUB_RAW_MIRRORS
 unset LOCALCLASH_GITHUB_MIRROR
 
@@ -36,47 +37,56 @@ assert_no_old_mirrors() {
 	fi
 }
 
-mkdir -p "${MIRROR_CACHE_DIR}"
-printf '%s\n' 'https://gh-proxy.com/https://github.com' > "${MIRROR_CACHE_DIR}/release"
+MIRROR_CACHE_DIR="$tmp_dir/cache"
 github_download_candidates 'https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json' > "${tmp_dir}/release.out"
 cat > "${tmp_dir}/release.expected" <<'EOF'
 https://gh-proxy.com/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
-https://proxy.vvvv.ee/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
-https://cors.isteed.cc/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
-https://gh.ddlc.top/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
-https://gh.xmly.dev/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
-https://ghproxy.net/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
+https://gh-proxy.org/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
+https://ghproxy.vip/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
 https://ghfast.top/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
+https://proxy.vvvv.ee/https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
 https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json
 EOF
 assert_file_equals "${tmp_dir}/release.out" "${tmp_dir}/release.expected"
 assert_no_old_mirrors "${tmp_dir}/release.out"
 
-printf '%s\n' 'https://gh-proxy.com/https://api.github.com' > "${MIRROR_CACHE_DIR}/api"
 github_download_candidates 'https://api.github.com/repos/qoli/localclash-luci/releases/latest' > "${tmp_dir}/api.out"
 cat > "${tmp_dir}/api.expected" <<'EOF'
 https://gh-proxy.com/https://api.github.com/repos/qoli/localclash-luci/releases/latest
+https://gh-proxy.org/https://api.github.com/repos/qoli/localclash-luci/releases/latest
 https://proxy.vvvv.ee/https://api.github.com/repos/qoli/localclash-luci/releases/latest
+https://v4.gh-proxy.org/https://api.github.com/repos/qoli/localclash-luci/releases/latest
 https://api.github.com/repos/qoli/localclash-luci/releases/latest
 EOF
 assert_file_equals "${tmp_dir}/api.expected" "${tmp_dir}/api.out"
 assert_no_old_mirrors "${tmp_dir}/api.out"
 
-printf '%s\n' 'https://gh-proxy.com/https://raw.githubusercontent.com' > "${MIRROR_CACHE_DIR}/raw"
 github_download_candidates 'https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version' > "${tmp_dir}/raw.out"
 cat > "${tmp_dir}/raw.expected" <<'EOF'
 https://gh-proxy.com/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
-https://proxy.vvvv.ee/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
-https://cors.isteed.cc/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
-https://gh.ddlc.top/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
-https://gh.xmly.dev/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
-https://ghproxy.net/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
-https://ghfast.top/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
+https://gh-proxy.org/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
+https://ghproxy.vip/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
 https://fastly.jsdelivr.net/gh/vernesong/OpenClash@core/master/core_version
+https://proxy.vvvv.ee/https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
 https://raw.githubusercontent.com/vernesong/OpenClash/core/master/core_version
 EOF
 assert_file_equals "${tmp_dir}/raw.out" "${tmp_dir}/raw.expected"
 assert_no_old_mirrors "${tmp_dir}/raw.out"
+
+origin=https://github.com/qoli/localClash/file
+base=https://ghproxy.vip/https://github.com
+now_epoch() { echo 1000; }
+note_github_candidate_success "$origin" "https://ghproxy.vip/$origin"
+note_github_candidate_failure "$origin" "https://gh-proxy.com/$origin"
+github_download_candidates "$origin" update_check > "$tmp_dir/ranked"
+[ "$(head -n 1 "$tmp_dir/ranked")" = "https://ghproxy.vip/$origin" ] || fail "valid release not preferred"
+[ "$(tail -n 1 "$tmp_dir/ranked")" = "https://gh-proxy.com/$origin" ] || fail "bad release not cooled down"
+[ -z "$(mirror_health api "$base")" ] || fail "health crossed request types"
+now_epoch() { echo 1120; }
+[ -z "$(mirror_health release https://gh-proxy.com/https://github.com)" ] || fail "cooldown did not expire"
+[ "$(mirror_health release "$base")" = ok ] || fail "healthy source expired early"
+now_epoch() { echo 1600; }
+[ -z "$(mirror_health release "$base")" ] || fail "success did not expire"
 
 GITHUB_MIRROR=direct
 github_download_candidates 'https://github.com/qoli/localClash/releases/latest/download/localclash-release-manifest.json' > "${tmp_dir}/direct.out"

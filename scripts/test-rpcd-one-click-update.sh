@@ -226,7 +226,7 @@ clear_task_input() {
 				return 1
 				;;
 			https://mirror.example/*)
-				printf 'ok\n' > "$2"
+				printf '%064d\n' 0 > "$2"
 				return 0
 				;;
 		esac
@@ -235,7 +235,7 @@ clear_task_input() {
 	fetch_url_direct_first "https://github.com/qoli/localclash-luci/releases/download/v-test/luci-app-localclash_0.1.0-test_all.ipk.sha256" "$downloaded" 2>"$stderr" || fail_test "direct-first mirror fallback failed"
 	grep -q 'Failed to send request: Operation not permitted' "$stderr" || fail_test "raw fetch stderr was not preserved"
 	grep -q '下载：正在切换 GitHub 镜像' "$LOG" || fail_test "mirror switch log was not written"
-	grep -q '^ok$' "$downloaded" || fail_test "mirror download output mismatch"
+	grep -Eq '^0{64}$' "$downloaded" || fail_test "mirror download output mismatch"
 )
 
 core_installed() {

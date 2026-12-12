@@ -110,7 +110,7 @@ printf '%s\n' "$result" | grep -q '"relation":"target_newer"' || fail_test "rela
 printf '%s\n' "$result" | grep -q '"update_available":true' || fail_test "update_available not true: ${result}"
 
 # A broken cache entry is discarded after its actual release response fails validation.
-[ "$(cat "$MIRROR_CACHE_DIR/api")" = https://valid.test ] || fail_test "unexpected cached API mirror"
+[ "$(mirror_health api https://valid.test)" = ok ] || fail_test "unexpected cached API mirror"
 cat > "${tmp_dir}/expected" <<EOF
 $LUCI_RELEASE_API
 https://slow.test/repos/qoli/localclash-luci/releases/latest
@@ -118,12 +118,12 @@ https://invalid.test/repos/qoli/localclash-luci/releases/latest
 https://missing-asset.test/repos/qoli/localclash-luci/releases/latest
 https://valid.test/repos/qoli/localclash-luci/releases/latest
 EOF
-diff -u "${tmp_dir}/expected" "${tmp_dir}/attempts"
-printf 'https://missing-asset.test\n' > "$MIRROR_CACHE_DIR/api"
+diff -u <(sort "$tmp_dir/expected") <(sort "$tmp_dir/attempts")
+note_github_candidate_success "$LUCI_RELEASE_API" "https://missing-asset.test/repos/qoli/localclash-luci/releases/latest"
 GITHUB_API_MIRRORS="https://missing-asset.test"
 result="$(luci_update_check || true)"
 printf '%s\n' "$result" | grep -q '"code":"luci_release_asset_missing"' || fail_test "missing asset error lost: ${result}"
-[ ! -f "$MIRROR_CACHE_DIR/api" ] || fail_test "unusable mirror remained in cache"
+[ "$(mirror_health api https://missing-asset.test)" = bad ] || fail_test "unusable mirror remained in cache"
 
 export LOCALCLASH_TEST_NO_VERSION=1
 result="$(luci_update_check || true)"
