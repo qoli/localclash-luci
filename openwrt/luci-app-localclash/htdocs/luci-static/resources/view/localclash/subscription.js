@@ -61,7 +61,7 @@ var callPoolScheduleSet = rpc.declare({
 	object: 'localclash',
 	method: 'pool_schedule_set_async',
 	nobatch: true,
-	params: [ 'enabled', 'period', 'enhanced_filter' ],
+	params: [ 'period', 'enhanced_filter' ],
 	expect: { '': {} }
 });
 
@@ -379,7 +379,7 @@ async function startPoolCapabilityTask(enabled) {
 }
 
 function poolCapabilityAvailable(capability) {
-	return capability && capability.ok === true && capability.status && typeof capability.status.enabled === 'boolean';
+	return capability && capability.ok === true && capability.status && capability.status.supported !== false && typeof capability.status.enabled === 'boolean';
 }
 
 function poolTaskInProgressText(enabled) {
@@ -418,6 +418,11 @@ async function waitForPoolTask(taskId, showProgress, taskName) {
 }
 
 function renderPoolCapability(capability, task, refreshSchedule, scheduleInfo) {
+	if (capability && capability.status && capability.status.supported === false)
+		return E('div', { 'class': 'cbi-section localclash-section' }, [
+			E('h3', {}, [ _('线路池') ]),
+			E('p', { 'id': 'localclash-pool-capability-help' }, [ _('Meta 使用 URL Test，不运行线路池和更新排程。切换到 Smart 后可使用线路池。') ])
+		]);
 	var available = poolCapabilityAvailable(capability);
 	var confirmedEnabled = !!available && capability.status.enabled;
 	var toggle = E('input', {
@@ -483,14 +488,15 @@ function renderPoolCapability(capability, task, refreshSchedule, scheduleInfo) {
 
 	return E('div', { 'class': 'cbi-section localclash-section' }, [
 		E('h3', {}, [ _('线路池') ]),
-		E('p', { 'id': 'localclash-pool-capability-help' }, [ scheduleInfo && scheduleInfo.communication_test_protocol >= 1 ? _('启用时，为 ChatGPT 地区优先组和 SMTP 支持出口执行专用通信测试，完成后自动应用，可以离开本页。「自动选择」始终由 Mihomo 从全部可选订阅出口中选路。关闭后，服务资格专用组暂停。') : _('启用时，路由器会在后台为「⚡ 自动选择」、「ChatGPT 美國優先」和「ChatGPT 台灣優先」进行首次线路筛选。完成后自动应用，可以离开本页。关闭后，「自动选择」使用全部可选订阅线路，服务资格专用组暂停。') ]),
+		E('p', { 'id': 'localclash-pool-capability-help' }, [ _('启用后，路由器会在后台进行首次线路筛选并启动更新排程。筛选完成后自动应用，可以离开本页。关闭线路池会同时停止定时更新。') ]),
+		scheduleInfo && scheduleInfo.smart_auto_pool ? E('p', {}, [ _('使用支持分组回退的 Smart 核心时，localClash 每分钟根据健康检查结果筛选最多 200 条线路，供「⚡ 自动选择」选路。没有可用候选或拨号失败时，Smart 会从全量组重新选路。') ]) : null,
 		E('label', { 'class': 'localclash-pool-switch', 'for': toggle.id }, [
 			toggle,
 			E('span', { 'class': 'localclash-pool-switch-track', 'aria-hidden': 'true' }),
 			E('span', {}, [ _('启用线路池') ])
 		]),
 		status
-	]);
+	].filter(Boolean));
 }
 
 function poolScheduleStatusText(result, capability) {
@@ -501,8 +507,18 @@ function poolScheduleStatusText(result, capability) {
 	if (!result.available)
 		lines.push(_('更新 localClash 核心和基础资产后即可启用。'));
 	var paused = poolCapabilityAvailable(capability) && !capability.status.enabled;
-	if (paused && result.schedule.enabled)
+	if (paused)
 		lines.push(_('定时更新已暂停，重新启用线路池后恢复。'));
+	if (!paused && result.automatic) {
+		if (result.automatic.state === 'ready')
+			lines.push(formatText(_('全量组可用 %s 条，自动选择已载入 %s 条。'), result.automatic.eligible, result.automatic.selected));
+		else if (result.automatic.state === 'waiting')
+			lines.push(_('自动选择正在等待新的健康检查结果。'));
+		else if (result.automatic.state === 'error')
+			lines.push(_('自动选择更新失败，请查看路由器系统日志。'));
+	}
+	if (!paused && result.schedule.enabled && result.schedule_running === false)
+		lines.push(_('线路池更新服务未运行，请重新保存定时设置。'));
 	if (result.last_run_at) {
 		lines.push(formatText(_('上次执行于 %s'), result.last_run_at));
 		lines.push(result.outcome === 'error' ? _('上次更新未全部完成，请查看路由器系统日志。') : _('上次更新成功。'));
@@ -519,12 +535,8 @@ function poolScheduleStatusText(result, capability) {
 
 function renderPoolSchedule(result, capability, task) {
 	var schedule = result && result.schedule || {};
-	var enabled = E('input', {
-		'id': 'localclash-pool-schedule-enabled',
-		'type': 'checkbox',
-		'checked': schedule.enabled === true ? '' : null,
-		'disabled': result && (result.available || schedule.enabled) ? null : ''
-	});
+	if (capability && capability.status && capability.status.supported === false)
+		return { section: null, refresh: function() {} };
 	var enhancedFilter = E('input', {
 		'id': 'localclash-pool-enhanced-filter',
 		'type': 'checkbox',
@@ -560,7 +572,7 @@ function renderPoolSchedule(result, capability, task) {
 		save.disabled = true;
 		statusRevision++;
 		try {
-			var started = existingTask || await callPoolScheduleSet(enabled.checked, period.value, enhancedFilter.checked);
+			var started = existingTask || await callPoolScheduleSet(period.value, enhancedFilter.checked);
 			if (!started || !started.ok || !started.task_id)
 				throw new Error(started && started.message || _('无法保存线路池定时更新设置。'));
 			var updated = await waitForPoolTask(started.task_id, function(connected) {
@@ -568,11 +580,9 @@ function renderPoolSchedule(result, capability, task) {
 			}, 'pool_schedule');
 			if (!updated || !updated.ok)
 				throw new Error(updated && updated.message || _('无法确认线路池定时设置已应用。'));
-			enabled.checked = updated.schedule.enabled;
 			period.value = updated.schedule.period;
 			enhancedFilter.checked = updated.schedule.enhanced_filter === true;
 			enhancedFilter.disabled = !updated.enhanced_filter_available && !enhancedFilter.checked;
-			enabled.disabled = !updated.available && !enabled.checked;
 			status.textContent = [ _('线路池定时设置已保存。'), poolScheduleStatusText(updated, capability) ].join('\n');
 		} catch (err) {
 			status.textContent = formatText(_('保存线路池定时设置失败（%s）'), err.message || String(err));
@@ -586,23 +596,21 @@ function renderPoolSchedule(result, capability, task) {
 
 	var section = E('div', { 'class': 'cbi-section localclash-section' }, [
 		E('h3', {}, [ _('线路池定时更新') ]),
-		E('p', {}, [ _('线路池启用时按所选周期复检。每天 08:00 按路由器本地时间执行。') ]),
+		E('p', {}, [ _('线路池启用后默认每 15 分钟复检一次。「每天 08:00」按路由器本地时间执行。') ]),
 		E('div', { 'class': 'localclash-schedule-grid' }, [
-			E('label', { 'class': 'localclash-schedule-enabled', 'for': enabled.id }, [
-				enabled, E('span', {}, [ _('启用线路池定时更新') ])
-			]),
 			E('label', { 'class': 'localclash-schedule-hour', 'for': period.id }, [
 				E('span', {}, [ _('更新周期') ]), period
 			])
 		]),
 		E('label', { 'class': 'localclash-schedule-enabled', 'for': enhancedFilter.id }, [
-			enhancedFilter, E('span', {}, [ _('篩選增強') ])
+			enhancedFilter, E('span', {}, [ _('增强筛选') ])
 		]),
-		E('p', { 'id': 'localclash-pool-enhanced-help' }, [ result && result.communication_test_protocol >= 1 ? _('增强筛选要求 ChatGPT 支持地区及完整的 SSE、WebSocket 通信。每轮先重新测试历史合格出口，再补充其他候选；交付的每条线路都须本轮通过测试。默认每项测试总额为 15 分钟，更新周期另行计算。') : result && result.smtp_pool ? _('增强筛选会检查 Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性。') : _('保存订阅时使用基础筛选。启用后，自动池定时重筛会追加 SMTP STARTTLS、Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性检查。') ]),
+		result && result.default_test_seconds === 600 ? E('p', { 'id': 'localclash-pool-budget' }, [ _('每项通信测试默认最多用时 10 分钟。测试时间额度与更新周期分开计算。') ]) : null,
+		E('p', { 'id': 'localclash-pool-enhanced-help' }, [ result && result.communication_test_protocol >= 1 ? _('增强筛选要求 ChatGPT 支持地区及完整的 SSE、WebSocket 通信。每轮先重新测试历史合格出口，再补充其他候选；交付的每条线路都须本轮通过测试。') : result && result.smtp_pool ? _('增强筛选会检查 Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性。') : _('保存订阅时使用基础筛选。启用后，自动池定时重筛会追加 SMTP STARTTLS、Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性检查。') ]),
 		result && result.smtp_pool ? E('p', {}, [ _('默认模板中的「📧 SMTP」用于 smtp.gmail.com 的 TCP 587 连接。启用线路池后可选择「📮 SMTP 支持出口」，优先使用通过 STARTTLS 检查的线路。') ]) : null,
 		result && result.youtube_bulk === true ? E('p', {}, [ _('启用增强筛选后，YouTube 可选择「📦 大流量优选」。优先使用连续下载稳定的节点，合格数量不足时保留候补出口。具体保底策略由已安装的 Core 版本决定。每个完整测试下载 6 MiB 视频。') ]) : null,
 		result && result.enhanced_chatgpt_streaming === true ? E('p', {}, [ _('「ChatGPT 美國優先」与「ChatGPT 台灣優先」分别使用各自的地区优先策略。定时重筛也会通过公开测试服务检查 SSE 和 WebSocket。每次重筛最多检测三轮，至少两轮的两项检查都完成后入池。') ]) : null,
-		result && !result.enhanced_filter_available ? E('p', {}, [ _('更新 localClash 基础资产后可启用篩選增強。') ]) : null,
+		result && !result.enhanced_filter_available ? E('p', {}, [ _('更新 localClash 基础资产后可启用增强筛选。') ]) : null,
 		status,
 		actionRow([ save ])
 	].filter(Boolean));
@@ -730,6 +738,6 @@ return view.extend({
 				]),
 				renderPoolCapability(data[2], data[3], poolSchedule.refresh, data[1]),
 				poolSchedule.section
-			]);
+			].filter(Boolean));
 	}
 });

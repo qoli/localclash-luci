@@ -440,6 +440,7 @@ call_core() {
 			printf '{"ok":true,"changed":true,"summary":"default policy synced","status":{"transaction":{"committed":true}}}\n'
 			;;
 		"config render --json")
+			assert_material_core "$*"
 			if [ "${MOCK_CONFIG_RENDER_FAIL:-0}" = "1" ]; then
 				printf '{"ok":false,"code":"cached_subscription_invalid","message":"cached subscription cannot render"}\n'
 				return 1

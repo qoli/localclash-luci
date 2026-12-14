@@ -50,6 +50,10 @@ case "$1" in
 			rm "$test_dir/fail-once"
 			exit 1
 		fi
+		if [ -f "$test_dir/no-start-once" ]; then
+			rm -f "$test_dir/no-start-once" "$test_dir/running"
+			exit 0
+		fi
 		touch "$test_dir/running"
 		;;
 	*) exit 1 ;;
@@ -69,6 +73,7 @@ enhanced=false
 [ ! -f "$profile" ] || enhanced="$(jq -r '.enhanced_filter // false' "$profile")"
 if [ "$3" = --enabled ]; then
 	enabled="$4"
+	[ "${5:-}" != --enhanced-filter ] || enhanced="$6"
 	jq -n --argjson enabled "$enabled" --argjson enhanced "$enhanced" '{pools_disabled: ($enabled | not),enhanced_filter:$enhanced}' > "$profile"
 elif [ -f "$profile" ]; then
 	enabled="$(jq -r --argjson default "$enabled" 'if .pools_disabled == null then $default else (.pools_disabled | not) end' "$profile")"
@@ -77,21 +82,40 @@ if [ "$3" = --enhanced-filter ]; then
 	enhanced="$4"
 	jq -n --argjson enabled "$enabled" --argjson enhanced "$enhanced" '{pools_disabled:($enabled|not),enhanced_filter:$enhanced}' > "$profile"
 fi
-jq -n --argjson enabled "$enabled" --argjson enhanced "$enhanced" '{ok:true,status:{enabled:$enabled,enhanced_filter:$enhanced}}'
+if [ "${LOCALCLASH_TEST_META:-0}" = 1 ]; then
+	printf '{"ok":true,"status":{"core":"meta","supported":false,"enabled":false}}\n'
+else
+	jq -n --argjson enabled "$enabled" --argjson enhanced "$enhanced" '{ok:true,status:{core:"smart",supported:true,enabled:$enabled,enhanced_filter:$enhanced}}'
+fi
 CORE
 chmod +x "$CORE"
 export LOCALCLASH_CORE="$CORE"
 
 pool_schedule_get | jq -e '.schedule == {"enabled":false,"period":"15m","enhanced_filter":false} and .available == false and .enhanced_filter_available == false' >/dev/null
 pool_capability_get | jq -e '.status.enabled == false' >/dev/null
-apply_pool_capability true | jq -e '.status.enabled == true' >/dev/null
-if result="$(printf '{"enabled":true,"period":"15m"}\n' | pool_schedule_set)"; then
+if result="$(apply_pool_capability true)"; then
 	echo "Enabled without pool worker" >&2
 	exit 1
 fi
 printf '%s\n' "$result" | jq -e '.code == "pool_worker_missing"' >/dev/null
+pool_capability_get | jq -e '.status.enabled == false' >/dev/null
 touch "$worker"
 chmod +x "$worker"
+for fault in fail-once no-start-once; do
+	touch "$test_dir/$fault"
+	if result="$(apply_pool_capability true)"; then
+		echo "Enabled without a running scheduler ($fault)" >&2
+		exit 1
+	fi
+	printf '%s\n' "$result" | jq -e '.code == "pool_activation_failed"' >/dev/null
+	pool_capability_get | jq -e '.status.enabled == false' >/dev/null
+	[ ! -f "$test_dir/enabled" ] && [ ! -f "$test_dir/running" ]
+done
+# A disabled schedule left by an older LuCI version must not suppress activation.
+printf '0\n' > "$test_dir/uci/localclash.pool_schedule.enabled"
+apply_pool_capability true | jq -e '.status.enabled == true' >/dev/null
+[ -f "$test_dir/enabled" ] && [ -f "$test_dir/running" ]
+pool_schedule_get | jq -e '.schedule.enabled and .schedule_running and .schedule.period == "15m"' >/dev/null
 if result="$(printf '{"enabled":true,"period":"10m"}\n' | pool_schedule_set)"; then
 	echo "Accepted an unsupported period" >&2
 	exit 1
@@ -104,10 +128,10 @@ if result="$(printf '{"enabled":true,"period":"5m"}\n' | pool_schedule_set)"; th
 	exit 1
 fi
 printf '%s\n' "$result" | jq -e '.code == "pool_schedule_save_failed"' >/dev/null
-[ ! -f "$test_dir/uci/localclash.pool_schedule" ] && [ ! -f "$test_dir/enabled" ]
+[ ! -f "$test_dir/uci/localclash.pool_schedule" ] && [ -f "$test_dir/enabled" ] && [ -f "$test_dir/running" ]
 
 for period in 5m 15m 30m 1h daily-08; do
-	result="$(printf '{"enabled":true,"period":"%s"}\n' "$period" | pool_schedule_set)"
+	result="$(printf '{"period":"%s"}\n' "$period" | pool_schedule_set)"
 	printf '%s\n' "$result" | jq -e --arg period "$period" '.ok and .schedule == {"enabled":true,"period":$period,"enhanced_filter":false}' >/dev/null
 	[ -f "$test_dir/enabled" ] && [ -f "$test_dir/running" ]
 done
@@ -132,9 +156,9 @@ pool_schedule_get | jq -e '.enhanced_filter_available == true and .enhanced_chat
 cat > "$worker" <<'WORKER'
 #!/bin/sh
 [ "$1" = features ] || exit 1
-printf '{"enhanced_filter":true,"enhanced_chatgpt_streaming":true,"youtube_bulk":true,"smtp_pool":true,"communication_test_protocol":1}\n'
+printf '{"enhanced_filter":true,"enhanced_chatgpt_streaming":true,"youtube_bulk":false,"smtp_pool":true,"communication_test_protocol":1,"default_test_seconds":600,"smart_auto_pool":true}\n'
 WORKER
-pool_schedule_get | jq -e '.enhanced_filter_available == true and .enhanced_chatgpt_streaming == true and .smtp_pool == true and .communication_test_protocol == 1' >/dev/null
+pool_schedule_get | jq -e '.enhanced_filter_available == true and .enhanced_chatgpt_streaming == true and .smtp_pool == true and .communication_test_protocol == 1 and .smart_auto_pool and .default_test_seconds == 600' >/dev/null
 if result="$(printf '{"enabled":true,"period":"daily-08","enhanced_filter":2}\n' | pool_schedule_set)"; then
 	echo "Accepted an invalid enhanced filtering setting" >&2
 	exit 1
@@ -154,7 +178,7 @@ if result="$(printf '{"enabled":true,"period":"30m"}\n' | LOCALCLASH_TEST_POOL_R
 	exit 1
 fi
 printf '%s\n' "$result" | jq -e '.code == "pool_capability_unavailable"' >/dev/null
-if LOCALCLASH_TEST_POOL_READ_FAIL=1 pool_schedule_service_apply 1; then
+if LOCALCLASH_TEST_POOL_READ_FAIL=1 pool_schedule_service_apply; then
 	echo "Reconciled the scheduler without reading the pool setting" >&2
 	exit 1
 fi
@@ -179,19 +203,37 @@ start_service
 printf '%s\n' command "$worker" schedule --runtime "$STATE_DIR/.runtime/mihomo" --period daily-08 | cmp - "$test_dir/command"
 
 mkdir -p "$STATE_DIR/.runtime/mihomo/qualified-pools"
+printf '{"state":"ready","eligible":"1:2","selected":0}\n' > "$STATE_DIR/.runtime/mihomo/qualified-pools/automatic.json"
+pool_schedule_get | jq -e '.automatic == null' >/dev/null
+printf '{"state":"ready","eligible":663,"selected":200}\n' > "$STATE_DIR/.runtime/mihomo/qualified-pools/automatic.json"
+pool_schedule_get | jq -e '.automatic == {"state":"ready","eligible":663,"selected":200}' >/dev/null
 printf '{"next_run_at":"2026-11-13T08:00:00+08:00","youtube_bulk":{"measured":4,"reserves":26}}\n' > "$STATE_DIR/.runtime/mihomo/qualified-pools/schedule.json"
 pool_schedule_get | jq -e '.next_run_at == "2026-11-13T08:00:00+08:00" and .bulk_measured == 4 and .bulk_reserves == 26' >/dev/null
-printf '{"version":2,"mode":"router","core":"meta"}\n' > "$STATE_DIR/localclash-runtime.json"
+printf '0\n' > "$test_dir/uci/localclash.pool_schedule.enabled"
 rm "$test_dir/instance"
-start_service
+LOCALCLASH_TEST_META=1 start_service
 [ ! -f "$test_dir/instance" ]
-pool_schedule_get | jq -e '.schedule.enabled == true and .next_run_at == ""' >/dev/null
-LOCALCLASH_TEST_POOL_DEFAULT=true start_service
+LOCALCLASH_TEST_META=1 pool_schedule_reconcile
+if result="$(printf '{"period":"5m"}\n' | LOCALCLASH_TEST_META=1 pool_schedule_set)"; then
+	echo "Changed a Smart schedule on Meta" >&2
+	exit 1
+fi
+printf '%s\n' "$result" | jq -e '.code == "pool_smart_required"' >/dev/null
+[ ! -f "$test_dir/running" ] && [ ! -f "$test_dir/enabled" ]
+LOCALCLASH_TEST_META=1 pool_schedule_get | jq -e '.schedule.enabled == false and .automatic == null and .next_run_at == ""' >/dev/null
+if result="$(LOCALCLASH_TEST_META=1 apply_pool_capability true)"; then
+	echo "Activated pools on Meta" >&2
+	exit 1
+fi
+printf '%s\n' "$result" | jq -e '.code == "pool_smart_required"' >/dev/null
+pool_schedule_reconcile
+[ -f "$test_dir/running" ] && [ -f "$test_dir/enabled" ]
+start_service
 grep -qx pool_scheduler "$test_dir/instance"
 
 apply_pool_capability false | jq -e '.status.enabled == false' >/dev/null
 [ ! -f "$test_dir/enabled" ] && [ ! -f "$test_dir/running" ]
-pool_schedule_get | jq -e '.schedule == {"enabled":true,"period":"daily-08","enhanced_filter":false} and .next_run_at == ""' >/dev/null
+pool_schedule_get | jq -e '.schedule == {"enabled":false,"period":"daily-08","enhanced_filter":false} and .next_run_at == ""' >/dev/null
 rm "$test_dir/instance"
 start_service
 [ ! -f "$test_dir/instance" ]
@@ -201,11 +243,15 @@ apply_pool_capability true | jq -e '.status.enabled == true' >/dev/null
 [ -f "$test_dir/enabled" ] && [ -f "$test_dir/running" ]
 pool_schedule_get | jq -e '.schedule == {"enabled":true,"period":"30m","enhanced_filter":false}' >/dev/null
 
-result="$(printf '{"enabled":false,"period":"15m"}\n' | pool_schedule_set)"
-printf '%s\n' "$result" | jq -e '.schedule == {"enabled":false,"period":"15m","enhanced_filter":false}' >/dev/null
-[ ! -f "$test_dir/enabled" ] && [ ! -f "$test_dir/running" ]
+if result="$(printf '{"enabled":false,"period":"15m"}\n' | pool_schedule_set)"; then
+	echo "Allowed disabling the mandatory schedule" >&2
+	exit 1
+fi
+printf '%s\n' "$result" | jq -e '.code == "pool_schedule_required"' >/dev/null
+pool_schedule_get | jq -e '.schedule.enabled and .schedule.period == "30m" and .schedule_running' >/dev/null
+[ -f "$test_dir/enabled" ] && [ -f "$test_dir/running" ]
 apply_pool_capability true | jq -e '.status.enabled == true' >/dev/null
-[ ! -f "$test_dir/enabled" ] && [ ! -f "$test_dir/running" ]
+[ -f "$test_dir/enabled" ] && [ -f "$test_dir/running" ]
 
 TASK_STATUS="$test_dir/pool-task.json"
 for requested in true false; do

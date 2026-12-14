@@ -25,10 +25,10 @@ assert(source.includes("method: 'pool_schedule_set_async'"));
 assert(source.includes("method: 'pool_capability_get'"));
 assert(source.includes("method: 'pool_capability_set_async'"));
 assert(!source.includes("_('应用线路池设置')"), 'the pool switch must submit directly');
-assert(source.includes('callPoolScheduleSet(enabled.checked, period.value, enhancedFilter.checked)'));
+assert(source.includes('callPoolScheduleSet(period.value, enhancedFilter.checked)'));
 assert(source.includes("id': 'localclash-pool-capability-enabled'"));
-assert(source.includes("params: [ 'enabled', 'period', 'enhanced_filter' ]"));
-assert(source.includes("_('篩選增強')"));
+assert(source.includes("params: [ 'period', 'enhanced_filter' ]"));
+assert(source.includes("_('增强筛选')"));
 for (const period of [ '5m', '15m', '30m', '1h', 'daily-08' ])
 	assert(source.includes("[ '" + period + "', _("));
 assert(source.includes('if (task && task.cancellable === false)'));
@@ -80,8 +80,16 @@ function subscriptionHarness() {
 
 async function testSubscriptionActions() {
 	const protocol = subscriptionHarness();
-	protocol.view.render([{}, { ok: true, communication_test_protocol: 1, smtp_pool: true, schedule: {} }, { ok: true, status: { enabled: true } }, {}]);
-	assert.match(protocol.byID.get('localclash-pool-capability-help').textContent, /Mihomo 从全部可选订阅出口中选路/);
+	protocol.view.render([{}, { ok: true, communication_test_protocol: 1, smtp_pool: true, smart_auto_pool: true, default_test_seconds: 600, automatic: { state: "ready", eligible: 663, selected: 200 }, schedule: { enabled: true } }, { ok: true, status: { enabled: true } }, {}]);
+	assert.match(protocol.byID.get('localclash-pool-capability-help').textContent, /启动更新排程/);
+	assert.match(protocol.byID.get('localclash-pool-budget').textContent, /10 分钟/);
+	assert.match(protocol.byID.get('localclash-pool-schedule-status').textContent, /663 条.*200 条/);
+	const meta = subscriptionHarness();
+	meta.view.render([{}, { ok: true, schedule: {} }, { ok: true, status: { core: 'meta', supported: false, enabled: false } }, {}]);
+	assert.match(meta.byID.get('localclash-pool-capability-help').textContent, /Meta 使用 URL Test/);
+	assert(!meta.byID.has('localclash-pool-capability-enabled'));
+	assert(!meta.byID.has('localclash-pool-schedule-period'));
+	assert(meta.byID.has('localclash-subscription-schedule-enabled'));
 	assert.match(protocol.byID.get('localclash-pool-enhanced-help').textContent, /重新测试历史合格出口/);
 	assert.doesNotMatch(protocol.byID.get('localclash-pool-enhanced-help').textContent, /Ubuntu|TMDB/);
 	const harness = subscriptionHarness();
@@ -111,7 +119,7 @@ async function testSubscriptionActions() {
 	assert.match(status.textContent, /下次执行：/);
 
 	const poolSave = buttons.get('保存线路池定时设置');
-	byID.get('localclash-pool-schedule-enabled').checked = true;
+	assert(!byID.has('localclash-pool-schedule-enabled'));
 	byID.get('localclash-pool-schedule-period').value = '15m';
 	byID.get('localclash-pool-enhanced-filter').checked = true;
 	harness.response = {
@@ -128,7 +136,7 @@ async function testSubscriptionActions() {
 	harness.rpcResponse = oldRPC;
 	assert.deepStrictEqual(calls.pop(), { method: 'task_status', args: [] });
 	await new Promise(resolve => setImmediate(resolve));
-	assert.deepStrictEqual(calls.pop(), { method: 'pool_schedule_set_async', args: [true, '15m', true] });
+	assert.deepStrictEqual(calls.pop(), { method: 'pool_schedule_set_async', args: ['15m', true] });
 	assert.strictEqual(byID.get('localclash-pool-enhanced-filter').checked, true);
 	assert.strictEqual(byID.get('localclash-pool-enhanced-filter').disabled, false);
 
