@@ -76,12 +76,16 @@ EOF
 chmod 755 "${build_dir}/scripts/post-install"
 cp "${build_dir}/scripts/post-install" "${build_dir}/scripts/post-upgrade"
 
-docker run --rm \
-	-v "${repo_root}:/work" \
-	-w /work \
+# 在容器内处理副本，避免将宿主机的 UID/GID 写入包或修改工作区所有权。
+docker run --rm --network=none \
+	-v "${build_dir}:/input:ro" \
+	-v "${dist_dir}:/dist" \
+	-e "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}" \
 	"${image}" \
 	sh -lc "
 		set -euo pipefail
+		cp -a /input/pkg /tmp/pkg
+		chown -Rh 0:0 /tmp/pkg
 		apk mkpkg \
 			--info 'name:${pkg_name}' \
 			--info 'version:${apk_version}' \
@@ -92,12 +96,13 @@ docker run --rm \
 			--info 'url:https://github.com/qoli/localclash-luci' \
 			--info 'maintainer:qoli' \
 			--info 'depends:luci-base luci-lib-nixio lua rpcd uclient-fetch curl ca-bundle jsonfilter firewall4 nftables ip-full kmod-tun kmod-nft-tproxy' \
-			--files '/work/.build/apk/pkg' \
-			--script 'post-install:/work/.build/apk/scripts/post-install' \
-			--script 'post-upgrade:/work/.build/apk/scripts/post-upgrade' \
+			--files '/tmp/pkg' \
+			--script 'post-install:/input/scripts/post-install' \
+			--script 'post-upgrade:/input/scripts/post-upgrade' \
 			--xattrs=no \
-			--output '/work/dist/${apk_name}'
-		apk --allow-untrusted verify '/work/dist/${apk_name}'
+			--output '/dist/${apk_name}'
+		apk --allow-untrusted verify '/dist/${apk_name}'
 	"
+"${repo_root}/scripts/verify-apk-ownership.sh" < "${dist_dir}/${apk_name}"
 
 printf 'Built package: %s\n' "${dist_dir}/${apk_name}"

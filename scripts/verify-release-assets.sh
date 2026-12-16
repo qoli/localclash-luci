@@ -54,6 +54,8 @@ fi
 	done
 )
 
+"${repo_root}/scripts/verify-apk-ownership.sh" < "$dist_dir/${pkg_name}-${pkg_version}-r${pkg_release}.apk"
+
 for bundle_arch in x86_64 aarch64; do
 	run_file="$dist_dir/localclash-istore-${release_tag}-${bundle_arch}.run"
 	ipk_path="./packages/${pkg_name}_${pkg_version}-${pkg_release}_all.ipk"
