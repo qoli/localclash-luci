@@ -90,12 +90,9 @@ ln -s "${tmp_dir}/persistent-observations" "$STATE_DIR/.runtime/observations"
 "${collector_command[@]}" || fail_test "configured available storage was rejected"
 rm -f "$COLLECTOR_TRACE"
 rmdir "${tmp_dir}/persistent-observations"
-if "${collector_command[@]}" 2>"${tmp_dir}/storage.err"; then
-	fail_test "missing linked storage silently launched the collector"
-fi
-[ ! -e "$COLLECTOR_TRACE" ] || fail_test "collector ran without its configured storage"
+"${collector_command[@]}" || fail_test "memory scoring must survive missing developer storage"
+[ -s "$COLLECTOR_TRACE" ] || fail_test "collector skipped when storage is missing"
 [ ! -e "${tmp_dir}/persistent-observations" ] || fail_test "missing storage was replaced"
-grep -q '日志存储目录不可用' "${tmp_dir}/storage.err" || fail_test "missing storage error not reported"
 
 blocked="${tmp_dir}/blocked"
 printf 'not-a-directory\n' > "$blocked"

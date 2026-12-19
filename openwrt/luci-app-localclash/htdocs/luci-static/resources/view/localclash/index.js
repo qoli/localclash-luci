@@ -1055,37 +1055,57 @@ function rewardPolicyControls() {
 
 function logStorageControls() {
 	var status = E('p', { 'class': 'localclash-muted', 'role': 'status' }, [ _('正在读取日志保存设置…') ]);
-	var checkbox = E('input', {
-		'type': 'checkbox', 'id': 'localclash-developer-raw', 'disabled': true,
-		'change': function(ev) {
-			var requested = ev.currentTarget.checked;
-			checkbox.disabled = true;
-			status.textContent = _('正在保存…');
-			callLogStorageSet(requested).then(function(result) {
-				if (!result || result.ok !== true || !result.storage || result.storage.developer_raw !== requested)
-					throw new Error(result && result.message || _('日志设置读回失败。'));
-				checkbox.checked = result.storage.developer_raw;
-				checkbox.disabled = false;
-				status.textContent = result.summary;
-			}).catch(function(err) {
-				return load(err.message);
-			});
-		}
+	var help = E('p', { 'class': 'localclash-muted' });
+	var busy = false;
+	var checkbox = E('input', { 'type': 'checkbox', 'id': 'localclash-developer-raw', 'disabled': true,
+		'change': function(ev) { refresh(ev.currentTarget.checked); }
 	});
-	function load(message) {
-		return callLogStorageGet().then(function(result) {
-			if (!result || result.ok !== true || !result.storage || typeof result.storage.developer_raw !== 'boolean')
-				throw new Error(result && result.message || _('无法读取日志保存设置。'));
-			checkbox.checked = result.storage.developer_raw;
-			checkbox.disabled = false;
-			status.textContent = message || (checkbox.checked ? _('已开启：完整原始日志，总容量上限 15 GiB。') : _('已关闭：总容量上限 64 MiB。'));
-		}).catch(function(err) { checkbox.disabled = true; status.textContent = (message ? message + ' ' : '') + err.message; });
+	function show(s) {
+		checkbox.indeterminate = !!s.developer_policy_unavailable;
+		checkbox.checked = s.developer_raw;
+		if (s.scoring_storage !== 'memory') {
+			help.textContent = _('当前核心使用旧版日志存储策略，切换前请确认评分数据容量。');
+			status.textContent = _('当前核心未提供实时采集状态。');
+			return;
+		}
+		help.textContent = _('默认关闭。Smart 评分使用内存中的必要数据。开启后额外保存完整调试日志和诊断数据，总容量上限 15 GiB。关闭后停止新增，已有数据将在保留期内自动清理。');
+		var states = { warming: _('等待样本'), healthy: _('正常'), degraded: _('异常'), disabled: _('已停用'), unavailable: _('采集器未连接') };
+		var items = [ _('Smart 评分') + ' ' + (states[s.scoring_state] || _('未知')) ];
+		if (s.scoring_state !== 'unavailable') {
+			items.push(s.developer_effective ? _('开发者日志已开启') : _('开发者日志已关闭'));
+			if (!s.developer_policy_unavailable && s.developer_effective !== s.developer_raw) items.push(_('设置尚未生效'));
+			items.push(_('开发者数据') + ' ' + (s.developer_used_bytes / 1073741824).toFixed(2) + ' / 15 GiB');
+			items.push(_('评分内存') + ' ' + (s.scoring_memory_bytes / 1048576).toFixed(1) + ' MiB');
+			if (s.last_successful_publish) items.push(_('上次发布') + ' ' + new Date(s.last_successful_publish).toLocaleString());
+			if (s.incomplete_batches) items.push(_('不完整批次') + ' ' + s.incomplete_batches);
+			if (s.scoring_gaps) items.push(_('评分数据缺口') + ' ' + s.scoring_gaps);
+			if (s.developer_dropped_records) items.push(_('丢弃的开发者记录') + ' ' + s.developer_dropped_records);
+			if (s.developer_error) items.push(_('开发者数据存储异常'));
+		}
+		if (s.developer_policy_unavailable) items.push(_('无法读取开发者日志设置'));
+		status.textContent = items.join(' · ');
 	}
-	load();
+	function refresh(requested) {
+		if (busy) return;
+		busy = true;
+		var saving = typeof requested === 'boolean';
+		if (saving) { checkbox.disabled = true; status.textContent = _('正在保存…'); }
+		return (saving ? callLogStorageSet(requested) : callLogStorageGet()).then(function(result) {
+			var s = result && result.storage;
+			if (!s || result.ok !== true || typeof s.developer_raw !== 'boolean' || (saving && s.developer_raw !== requested))
+				throw new Error(result && result.message || _('日志设置读回失败。'));
+			show(s);
+			checkbox.disabled = !!s.developer_policy_unavailable;
+		}).catch(function(err) {
+			checkbox.disabled = true;
+			status.textContent = err.message;
+		}).finally(function() { busy = false; });
+	}
+	refresh();
+	poll.add(function() { return refresh(); }, 5);
 	return E('div', {}, [
 		E('label', { 'for': 'localclash-developer-raw' }, [ checkbox, ' ', _('开发者模式：保留完整原始日志') ]),
-		E('p', { 'class': 'localclash-muted' }, [ _('默认关闭。保留最近 10 分钟计分明细和一天摘要；开启后额外保留原始调试日志，总容量上限为 15 GiB。关闭后清理额外的原始日志，恢复 64 MiB 上限。') ]),
-		status
+		help, status
 	]);
 }
 
