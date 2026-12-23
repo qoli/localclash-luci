@@ -190,7 +190,7 @@ status_json() {
 	if [ "${1:-}" = --probe-dns ] && [ "$RUNTIME_RUNNING" = true ] && [ "$DNS_LEASE_ACTIVE" = true ] && [ -n "$DNS_PORT" ]; then
 		dns_probe_field=',"probe":'"$(dns_probe_json)"
 	fi
-	printf '{"ok":true,"changed":false,"summary":"OpenWrt takeover status read.","status":{"schema_version":1,"profile_mode":"%s","runtime_running":%s,"controller_ready":%s,"effective":%s,"state_owned":%s,"core_switch_pending":%s,"config_sha256":"%s","dns_port":%s,"redir_port":%s,"tproxy_port":%s,"tun_device":"%s","ipv6":%s,"dns":{"mode":"ingress_deadman","fallback":"dnsmasq","path":"%s","lease_active":%s,"guard_basis":"runtime_lifecycle","guard_result":"%s","guard_reason":"%s","guard_updated_at_epoch":%s%s},"checks":{"fw4_available":%s,"nft_available":%s,"fw4_table":%s,"fw4_base_chains":%s,"tun_interface":%s,"fwmark_route_v4":%s,"nft_chains":%s,"tcp_redirect":%s,"udp_tun_mark":%s,"dns_hijack":%s,"local_dns_bypass":%s,"dns_active_sets":%s,"dns_ingress_redirect":%s,"dns_local_redirect":%s}},"changes":[],"warnings":[],"next_actions":[]}\n' \
+	printf '{"ok":true,"changed":false,"summary":"OpenWrt takeover status read.","status":{"schema_version":1,"profile_mode":"%s","runtime_running":%s,"controller_ready":%s,"effective":%s,"state_owned":%s,"core_switch_pending":%s,"config_sha256":"%s","dns_port":%s,"redir_port":%s,"tproxy_port":%s,"tun_device":"%s","ipv6":%s,"dns":{"mode":"ingress_deadman","fallback":"dnsmasq","path":"%s","lease_active":%s,"guard_basis":"runtime_lifecycle","local_dns_probe":"status","guard_result":"%s","guard_reason":"%s","guard_updated_at_epoch":%s%s},"checks":{"fw4_available":%s,"nft_available":%s,"fw4_table":%s,"fw4_base_chains":%s,"tun_interface":%s,"fwmark_route_v4":%s,"nft_chains":%s,"tcp_redirect":%s,"udp_tun_mark":%s,"dns_hijack":%s,"local_dns_bypass":%s,"dns_active_sets":%s,"dns_ingress_redirect":%s,"dns_local_redirect":%s}},"changes":[],"warnings":[],"next_actions":[]}\n' \
 		"$(json_escape "$PROFILE_MODE")" "$RUNTIME_RUNNING" "$CONTROLLER_READY" "$EFFECTIVE" "$STATE_OWNED" "$CORE_SWITCH_PENDING" \
 		"$(json_escape "$CONFIG_SHA256")" "$DNS_PORT_JSON" "$REDIR_PORT_JSON" "$TPROXY_PORT_JSON" "$(json_escape "$TUN_DEVICE")" "$IPV6" "$DNS_PATH" "$DNS_LEASE_ACTIVE" "$(json_escape "$GUARD_RESULT")" "$(json_escape "$GUARD_REASON")" "$GUARD_UPDATED_JSON" "$dns_probe_field" \
 		"$FW4_AVAILABLE" "$NFT_AVAILABLE" "$FW4_TABLE" "$FW4_BASE_CHAINS" "$TUN_INTERFACE" "$FWMARK_ROUTE_V4" "$NFT_CHAINS" "$TCP_REDIRECT" "$UDP_TUN_MARK" "$DNS_HIJACK" "$LOCAL_DNS_BYPASS" "$DNS_ACTIVE_SETS" "$DNS_INGRESS_REDIRECT" "$DNS_LOCAL_REDIRECT"
@@ -220,19 +220,25 @@ apply_takeover() {
 	fi
 	[ -x "$APPLY_IMPL" ] || { fail "takeover_implementation_missing" "OpenWrt takeover apply implementation is unavailable." '{}'; return 1; }
 	output="$(STATE_DIR="$STATE_DIR" DNS_PORT="$DNS_PORT" REDIR_PORT="$REDIR_PORT" TUN_DEVICE="$TUN_DEVICE" RUNTIME_STATE_FILE="$WORKDIR/.runtime/mihomo/runtime-supervision.json" FWMARK="$FWMARK" ROUTE_TABLE="$ROUTE_TABLE" RULE_PREF="$RULE_PREF" "$APPLY_IMPL" 2>&1)" || {
+		if [ "$?" -eq 75 ]; then
+			fail "takeover_firewall_pending" "OpenWrt firewall is not ready." '{"output":"'"$(json_escape "$output")"'"}'
+			return 1
+		fi
 		fail "takeover_apply_failed" "OpenWrt takeover apply failed." '{"output":"'"$(json_escape "$output")"'"}'
 		return 1
 	}
 	observe_rules
 	if ! rules_effective; then
-		fail "takeover_apply_verification_failed" "OpenWrt takeover rules did not pass post-apply verification." '{}'
+		fail "takeover_apply_verification_failed" "OpenWrt takeover rules did not pass post-apply verification." \
+			"$(printf '{"checks":{"fw4_available":%s,"nft_available":%s,"fw4_table":%s,"fw4_base_chains":%s,"tun_interface":%s,"fwmark_route_v4":%s,"nft_chains":%s,"tcp_redirect":%s,"udp_tun_mark":%s,"dns_hijack":%s,"local_dns_bypass":%s,"dns_active_sets":%s,"dns_ingress_redirect":%s,"dns_local_redirect":%s,"state_owned":%s}}' \
+				"$FW4_AVAILABLE" "$NFT_AVAILABLE" "$FW4_TABLE" "$FW4_BASE_CHAINS" "$TUN_INTERFACE" "$FWMARK_ROUTE_V4" "$NFT_CHAINS" "$TCP_REDIRECT" "$UDP_TUN_MARK" "$DNS_HIJACK" "$LOCAL_DNS_BYPASS" "$DNS_ACTIVE_SETS" "$DNS_INGRESS_REDIRECT" "$DNS_LOCAL_REDIRECT" "$STATE_OWNED")"
 		return 1
 	fi
 	printf 'applied\n' > "$STATE_DIR/repair-ticket" || {
 		fail "takeover_repair_state_write_failed" "OpenWrt takeover was applied but repair state could not be recorded." '{}'
 		return 1
 	}
-	printf '{"ok":true,"changed":true,"summary":"OpenWrt takeover applied and verified; DNS uses dnsmasq until the Mihomo lifecycle guard grants the ingress lease.","status":{"schema_version":1,"profile_mode":"router","runtime_running":true,"controller_ready":true,"effective":true,"state_owned":true,"config_sha256":"%s","dns_port":%s,"redir_port":%s,"tproxy_port":%s,"tun_device":"%s","ipv6":%s,"dns":{"mode":"ingress_deadman","fallback":"dnsmasq","path":"dnsmasq","lease_active":false,"guard_basis":"runtime_lifecycle"}},"changes":["takeover_applied","dns_lifecycle_lease_initialized"],"warnings":[],"next_actions":[]}\n' \
+	printf '{"ok":true,"changed":true,"summary":"OpenWrt takeover applied and verified; DNS uses dnsmasq until the Mihomo lifecycle guard grants the ingress lease.","status":{"schema_version":1,"profile_mode":"router","runtime_running":true,"controller_ready":true,"effective":true,"state_owned":true,"config_sha256":"%s","dns_port":%s,"redir_port":%s,"tproxy_port":%s,"tun_device":"%s","ipv6":%s,"dns":{"mode":"ingress_deadman","fallback":"dnsmasq","path":"dnsmasq","lease_active":false,"guard_basis":"runtime_lifecycle","local_dns_probe":"status"}},"changes":["takeover_applied","dns_lifecycle_lease_initialized"],"warnings":[],"next_actions":[]}\n' \
 		"$(json_escape "$CONFIG_SHA256")" "$DNS_PORT" "$REDIR_PORT" "$TPROXY_PORT" "$(json_escape "$TUN_DEVICE")" "$IPV6"
 }
 

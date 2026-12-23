@@ -141,6 +141,12 @@ call_takeover() {
 			printf '%s\n' "${MOCK_TAKEOVER_STATUS}"
 			;;
 		"apply --json")
+			if [ -f "$tmp_dir/transient" ]; then
+				[ "$LOCALCLASH_OFFLINE_BOOT" = 1 ] || fail_test "missing offline boot scope"
+				rm -f "$tmp_dir/transient"
+				printf '{"ok":false,"code":"takeover_apply_verification_failed","message":"fw4 reloading"}\n'
+				return 1
+			fi
 			[ "${MOCK_TAKEOVER_APPLY_RC:-0}" -eq 0 ] || { printf '{"ok":false,"code":"mock_apply_failed"}\n'; return "$MOCK_TAKEOVER_APPLY_RC"; }
 			mkdir -p "$(dirname "$TAKEOVER_REPAIR_TICKET")"
 			printf 'applied\n' > "$TAKEOVER_REPAIR_TICKET"
@@ -248,6 +254,7 @@ grep -q '^call_core runtime status --json$' "${tmp_dir}/trace" || fail_test "boo
 grep -q '^call_takeover apply --json$' "${tmp_dir}/trace" || fail_test "boot restore did not apply takeover"
 [ -f "$TAKEOVER_REPAIR_TICKET" ] || fail_test "boot restore should create same-boot repair ticket after applying takeover"
 
+rm -f "$TAKEOVER_REPAIR_TICKET" "$TAKEOVER_STATE_STATUS"
 BOOT_RESTORE_MAX_UPTIME=1
 : > "${tmp_dir}/trace"
 result="$(boot_restore_startup_run)"
@@ -261,6 +268,50 @@ BOOT_RESTORE_MAX_UPTIME=0
 result="$(boot_restore_startup_run)"
 printf '%s\n' "$result" | grep -q '"changed":true' || fail_test "boot restore startup should run when uptime guard is disabled: ${result}"
 grep -q '^call_core runtime start --json$' "${tmp_dir}/trace" || fail_test "boot restore startup did not start runtime when allowed"
+
+# A delayed guard callback is weaker than manual stop or a newer generation.
+printf 'applied\n' > "$TAKEOVER_STATE_STATUS"
+printf 'new\n' > "$tmp_dir/generation"
+for reason in stale revoked; do
+	: > "$tmp_dir/trace"
+	token=old
+	if [ "$reason" = revoked ]; then
+		token=new
+		rm -f "$TAKEOVER_REPAIR_TICKET"
+	fi
+	result="$(LOCALCLASH_TAKEOVER_RESTORE_SOURCE=firewall_guard LOCALCLASH_REPAIR_GENERATION="$token" takeover_restore_run)"
+	[[ "$result" == *generation_revoked* ]] || fail_test "stale guard: $result"
+	[ ! -s "$tmp_dir/trace" ] || fail_test "stale guard ran a mutation"
+done
+
+# Reuse the core after rollback. The wait must allow a separate manual stop.
+for action in retry stop; do
+	rm -f "$TAKEOVER_REPAIR_TICKET" "$TAKEOVER_STATE_STATUS" "$LOCK_DIR.boot-cancelled"
+	: > "$tmp_dir/transient"
+	: > "$tmp_dir/trace"
+	result="$(
+		sleep() {
+			if [ "$1" = 5 ] && [ ! -e "$LOCK_DIR" ]; then
+				trace unlocked
+				if [ "$action" = stop ]; then
+					with_lock cancel_boot_restore takeover_stop >/dev/null
+				fi
+			fi
+		}
+		TASK_HEARTBEAT_INTERVAL=1
+		boot_restore_startup_run
+	)"
+	grep -qx unlocked "$tmp_dir/trace" || fail_test "retry did not release its lock"
+	[ "$(grep -cx 'call_core runtime start --json' "$tmp_dir/trace")" = 1 ] || fail_test "boot restarted the same core"
+	if [ "$action" = stop ]; then
+		[ ! -e "$TAKEOVER_REPAIR_TICKET" ] || fail_test "stop did not veto retry"
+		[ "$(grep -cx 'call_takeover apply --json' "$tmp_dir/trace")" = 1 ] || fail_test "retried after stop"
+	else
+		[ -f "$TAKEOVER_REPAIR_TICKET" ] || fail_test "successful retry did not arm repair"
+		printf '%s' "$result" | python3 -c 'import json,sys; assert json.load(sys.stdin)["ok"]'
+	fi
+done
+rm -f "$LOCK_DIR.boot-cancelled"
 
 printf '{"ok":true,"running":true,"done":false,"started_at":1,"task":"one_click_update","summary":"一键更新任务正在运行。"}\n' > "$TASK_STATUS"
 rm -f "$TASK_PID" "$TASK_RESULT"

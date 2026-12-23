@@ -72,10 +72,18 @@ require_dnsmasq_wan_baseline() {
     [ "$wan_server" = true ] || { echo "dnsmasq noresolv mode has no non-loopback catch-all WAN upstream for DNS fail-safe" >&2; return 1; }
     return 0
   fi
+  # netifd publishes an empty or absent auto file before DHCP/PPPoE.
+  # An explicitly configured unusable resolver is still an error.
+  have_server=false
   for resolv_file in $WAN_RESOLV_FILES; do
     [ -f "$resolv_file" ] || continue
+    [ -r "$resolv_file" ] || return 1
+    grep -Eq '^[[:space:]]*nameserver([[:space:]]|$)' "$resolv_file" && have_server=true
     awk '$1 == "nameserver" && $2 !~ /^(127\.|0\.0\.0\.0$|::$|::1$)/ { found=1 } END { exit !found }' "$resolv_file" && return 0
   done
+  if [ "$have_server" = false ] && { [ "${LOCALCLASH_OFFLINE_BOOT:-0}" = 1 ] || grep -qx applied "$STATE_DIR/repair-ticket" 2>/dev/null; }; then
+    return 0
+  fi
   echo "no non-loopback WAN DNS server is available to dnsmasq for DNS fail-safe" >&2
   return 1
 }
@@ -265,7 +273,7 @@ add_dynamic_localdns6() {
   done
   sort -u "$STATE_DIR/local_dns6" > "$STATE_DIR/local_dns6.tmp" 2>/dev/null && mv "$STATE_DIR/local_dns6.tmp" "$STATE_DIR/local_dns6" || true
 }
-check_fw4_ready
+check_fw4_ready || exit 75
 wait_tun_ready
 [ -f "$RUNTIME_STATE_FILE" ] || { echo "Mihomo runtime supervision state is unavailable before takeover apply: $RUNTIME_STATE_FILE" >&2; exit 1; }
 require_dnsmasq_wan_baseline

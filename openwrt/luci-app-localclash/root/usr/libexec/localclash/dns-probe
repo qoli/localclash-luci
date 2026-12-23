@@ -49,7 +49,9 @@ end
 
 math.randomseed(os.time() + nixio.getpid())
 local query_id = math.random(0, 65535)
-local query = u16(query_id) .. u16(0x0100) .. u16(1) .. u16(0) .. u16(0) .. u16(0) ..
+-- STATUS is handled by the local DNS server without an upstream lookup.
+local status_probe = arg[6] == "status"
+local query = u16(query_id) .. u16(status_probe and 0x1000 or 0x0100) .. u16(1) .. u16(0) .. u16(0) .. u16(0) ..
 	encode_name(name) .. u16(1) .. u16(1)
 local socket_type = network == "udp" and "dgram" or "stream"
 local sock, code, message = nixio.socket("inet", socket_type)
@@ -104,7 +106,7 @@ end
 if math.floor(flags_high / 2) % 2 == 1 then
 	fail("DNS response is truncated")
 end
-if rcode ~= 0 and rcode ~= 3 then
+if not status_probe and rcode ~= 0 and rcode ~= 3 then
 	fail("DNS response returned unhealthy rcode " .. rcode)
 end
 

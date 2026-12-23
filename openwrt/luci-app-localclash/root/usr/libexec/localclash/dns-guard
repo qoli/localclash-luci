@@ -7,6 +7,11 @@ INTERVAL_SECONDS="${LOCALCLASH_DNS_GUARD_INTERVAL_SECONDS:-5}"
 LEASE_SECONDS="${LOCALCLASH_DNS_LEASE_SECONDS:-15}"
 STATUS_FILE="${LOCALCLASH_DNS_GUARD_STATUS_FILE:-$STATE_DIR/dns-guard-status.json}"
 
+HELPER="${LOCALCLASH_HELPER:-/usr/libexec/rpcd/localclash}"
+missing_generation=""
+missing_count=0
+last_failure=""
+
 json_escape() {
 	printf '%s' "$1" | tr '\n\r\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
@@ -36,7 +41,15 @@ write_status() {
 		rm -f "$tmp"
 		return 0
 	fi
-	mv -f "$tmp" "$STATUS_FILE"
+	mv -f "$tmp" "$STATUS_FILE" || return 1
+	# Keep transitions in the bounded journal, not a flash write per poll.
+	if [ "$result" = failure ] && [ "$reason" != "$last_failure" ]; then
+		last_failure="$reason"
+		"$HELPER" call takeover_trace dns_guard lease_failure reason "$reason" >/dev/null 2>&1 || true
+	elif [ "$result" = success ] && [ -n "$last_failure" ]; then
+		"$HELPER" call takeover_trace dns_guard lease_recovered previous "$last_failure" >/dev/null 2>&1 || true
+		last_failure=""
+	fi
 }
 
 valid_positive_integer() {
@@ -81,6 +94,22 @@ runtime_lifecycle_active() {
 	kill -0 "$runtime_pid" 2>/dev/null
 }
 
+# A standalone fw4 reload can remove every chain without an iface event.
+# Only submit a repair for the exact previously verified generation. The
+# transaction rechecks ownership and the ticket after acquiring the lock.
+repair_missing_rules() {
+	[ "$command_name" = run ] && [ -f "$STATE_DIR/repair-ticket" ] || return 0
+	if [ "$missing_generation" != "$generation_before" ]; then
+		missing_generation="$generation_before"
+		missing_count=0
+	fi
+	missing_count=$((missing_count + 1))
+	case "$missing_count" in 2|5|10) ;; *) return 0 ;; esac
+	runtime_lifecycle_active || return 0
+	LOCALCLASH_TAKEOVER_RESTORE_SOURCE=firewall_guard LOCALCLASH_REPAIR_GENERATION="$generation_before" \
+		"$HELPER" call takeover_restore </dev/null >/dev/null 2>&1 || true
+}
+
 renew_once() {
 	generation_before="$(takeover_generation 2>/dev/null || true)"
 	if [ -z "$generation_before" ]; then
@@ -89,10 +118,19 @@ renew_once() {
 	fi
 	if ! lease_rules_ready; then
 		write_status "$generation_before" inactive takeover_rules_missing dnsmasq
+		repair_missing_rules
 		return 0
 	fi
+	missing_count=0
 	if ! runtime_lifecycle_active; then
 		write_status "$generation_before" failure mihomo_runtime_inactive lease_expiring
+		return 1
+	fi
+	# A live PID can be stopped or wedged. Probe only the local DNS protocol,
+	# never an upstream name, before extending the ingress lease.
+	port="$(cat "$STATE_DIR/dns-port" 2>/dev/null || true)"
+	if ! "${LOCALCLASH_DNS_PROBE:-/usr/libexec/localclash/dns-probe}" 127.0.0.1 "$port" localhost udp 1 status >/dev/null 2>&1; then
+		write_status "$generation_before" failure local_dns_unresponsive lease_expiring
 		return 1
 	fi
 	batch="$(mktemp /tmp/localclash-dns-lease.XXXXXX)" || {

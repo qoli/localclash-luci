@@ -219,7 +219,7 @@ takeover_record_failure() {
 		umask 077
 		mkdir -p "$(dirname "$failure_path")" || exit 1
 		evidence_dir="$(mktemp -d "$(dirname "$failure_path")/.takeover-failure.XXXXXX")" || exit 1
-		if call_core runtime status --json > "$evidence_dir/runtime.json"; then runtime_rc=0; else runtime_rc=$?; fi
+		if restore_step incident_status "$evidence_dir/runtime.json" call_core runtime status --json; then runtime_rc=0; else runtime_rc=$?; fi
 		runtime_dir="$(jsonfilter -i "$evidence_dir/runtime.json" -e '@.status.runtime_dir' 2>/dev/null || true)"
 		runtime_log="$(jsonfilter -i "$evidence_dir/runtime.json" -e '@.status.log_file' 2>/dev/null || true)"
 		if [ -n "$runtime_dir" ]; then
@@ -232,6 +232,15 @@ takeover_record_failure() {
 		if [ "$valid" = true ]; then cat "$result" >> "$tmp"; else printf 'null' >> "$tmp"; fi
 		printf ',"output":' >> "$tmp"
 		file_lines_json "$result" >> "$tmp"
+		printf ',"resources":' >> "$tmp"
+		{
+			awk '/^(MemAvailable|SwapFree|MemTotal):/ { print }' /proc/meminfo 2>/dev/null
+			awk '/^oom_kill / { print }' /proc/vmstat 2>/dev/null
+			awk '{ print "loadavg", $1, $2, $3 }' /proc/loadavg 2>/dev/null
+			df -k "$STATE_DIR" 2>/dev/null | awk 'END { print "available_kb", $4 }'
+			awk '{ print "lock_stage", $1 }' "$LOCK_DIR/stage" 2>/dev/null || true
+		} > "$evidence_dir/resources"
+		file_lines_json "$evidence_dir/resources" >> "$tmp"
 		printf ',"evidence":{"runtime_status":' >> "$tmp"
 		takeover_file_evidence "$evidence_dir/runtime.json" "$evidence_dir/runtime.copy" 0 "$runtime_rc" >> "$tmp"
 		printf ',"mihomo_log":' >> "$tmp"
@@ -1075,12 +1084,21 @@ write_task_done() {
 	printf '{"ok":true,"running":false,"done":true,"started_at":%s,"completed_at":%s,"task":"%s","exit_code":%s,"result":%s%s}\n' "$started" "$completed" "$(json_escape "$task")" "$rc" "$result" "$extra" > "${TASK_STATUS}.tmp.$$" && mv "${TASK_STATUS}.tmp.$$" "$TASK_STATUS"
 }
 
+process_start_ticks() {
+	# stat field 2 (comm) may contain spaces and parentheses.
+	awk '{sub(/^.*\) /,""); print $20}' "/proc/$1/stat" 2>/dev/null || true
+}
+
 lock_pid_alive() {
-	local pid
+	local pid expected actual
 	[ -f "$LOCK_DIR/pid" ] || return 1
 	pid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
-	[ -n "$pid" ] || return 1
-	kill -0 "$pid" 2>/dev/null
+	case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+	kill -0 "$pid" 2>/dev/null || return 1
+	[ -s "$LOCK_DIR/start_ticks" ] || return 0
+	expected="$(cat "$LOCK_DIR/start_ticks" 2>/dev/null)"
+	actual="$(process_start_ticks "$pid")"
+	[ -z "$actual" ] || [ -z "$expected" ] || [ "$actual" = "$expected" ]
 }
 
 clear_stale_lock() {
@@ -1172,10 +1190,16 @@ reconcile_task_status() {
 }
 
 with_lock() {
+	local waited rc limit
+	limit=120
+	case "$1" in takeover_restore_run) limit=8 ;; esac
 	waited=0
 	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
 		clear_stale_lock
-		if [ "$waited" -ge 120 ]; then
+		if [ "$waited" -ge "$limit" ]; then
+			takeover_log_event_safe task_lock timeout task "$1" waited "$waited" \
+				owner "$(cat "$LOCK_DIR/pid" 2>/dev/null)" progress "$(cat "$LOCK_DIR/progress" 2>/dev/null)" \
+				stage "$(cat "$LOCK_DIR/stage" 2>/dev/null)" started "$(cat "$LOCK_DIR/started" 2>/dev/null)"
 			log_line "等待任务锁超时：$*"
 			fail "task_locked" "另一个 localClash 任务仍在运行，请稍后再试。"
 			return 1
@@ -1184,7 +1208,12 @@ with_lock() {
 		sleep 1
 	done
 	printf '%s\n' "$$" > "$LOCK_DIR/pid"
-	trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+	printf '%s\n' "$1" > "$LOCK_DIR/stage"
+	process_start_ticks "$$" > "$LOCK_DIR/start_ticks"
+	now_epoch > "$LOCK_DIR/started"
+	trap '[ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" != "$$" ] || rm -rf "$LOCK_DIR"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 	"$@"
 	rc=$?
 	rm -rf "$LOCK_DIR" 2>/dev/null || true
@@ -2272,7 +2301,7 @@ call_takeover() {
 		return 1
 	fi
 	workdir="$(resolve_state_dir)" || return 1
-	(cd / && LOCALCLASH_CORE="$CORE" LOCALCLASH_WORKDIR="$workdir" "$TAKEOVER_MANAGER" "$@") 2>>"$LOG"
+	(cd / && LOCALCLASH_OFFLINE_BOOT="${LOCALCLASH_OFFLINE_BOOT:-0}" LOCALCLASH_CORE="$CORE" LOCALCLASH_WORKDIR="$workdir" "$TAKEOVER_MANAGER" "$@") 2>>"$LOG"
 }
 
 takeover_status() {
@@ -6073,7 +6102,10 @@ runtime_start_takeover_run() {
 	}
 
 	log_line "运行时接管：正在启动运行时"
-	if run_with_heartbeat "运行时接管：正在启动运行时" "$tmpdir/runtime.json" runtime_start; then
+	if [ "$source" = boot_auto_restore ] && [ "${boot_attempt:-1}" -gt 1 ] && runtime_running; then
+		printf '{"ok":true,"changed":false}\n' > "$tmpdir/runtime.json"
+		rc=0
+	elif run_with_heartbeat "运行时接管：正在启动运行时" "$tmpdir/runtime.json" runtime_start; then
 		rc=0
 	else
 		rc=$?
@@ -6107,8 +6139,12 @@ runtime_start_takeover_run() {
 	fi
 
 	log_line "运行时接管：正在应用网络接管"
-	run_with_heartbeat "运行时接管：正在应用网络接管" "$tmpdir/takeover.json" call_takeover apply --json
-	rc=$?
+	rc=0
+	if [ "$source" = boot_auto_restore ]; then
+		LOCALCLASH_OFFLINE_BOOT=1 run_with_heartbeat "运行时接管：正在应用网络接管" "$tmpdir/takeover.json" call_takeover apply --json || rc=$?
+	else
+		run_with_heartbeat "运行时接管：正在应用网络接管" "$tmpdir/takeover.json" call_takeover apply --json || rc=$?
+	fi
 	if [ "$rc" -ne 0 ]; then
 		log_line "运行时接管：网络接管应用失败"
 		takeover_record_failure "$source" takeover_apply "$rc" "$tmpdir/takeover.json"
@@ -6117,8 +6153,17 @@ runtime_start_takeover_run() {
 		error_message="$(printf '%s\n' "$error_fields" | sed -n '2p')"
 		takeover_log_event_safe "$source" "runtime_takeover_finished" "result" "failure" "stage" "takeover_apply" "exit_code" "$rc" "core_code" "$error_code" "message" "$error_message"
 		log_line "运行时接管：正在撤销可能残留的网络接管"
-		if call_takeover stop --json > "$tmpdir/takeover-stop.json"; then
+		if restore_step rollback "$tmpdir/takeover-stop.json" call_takeover stop --json; then
 			log_line "运行时接管：网络接管撤销完成"
+			if [ "$source" = boot_auto_restore ] && [ "${boot_retry_delay:-0}" -gt 0 ]; then
+				case "$error_code" in
+					takeover_apply_verification_failed|takeover_firewall_pending|takeover_runtime_not_ready)
+						takeover_log_event_safe "$source" retry_scheduled delay "$boot_retry_delay" core_code "$error_code"
+						rm -rf "$tmpdir"
+						return 75
+						;;
+				esac
+			fi
 		else
 			log_line "运行时接管：网络接管撤销也失败"
 		fi
@@ -6209,7 +6254,16 @@ takeover_net_restore_attempt() {
 		ok '"changed":false,"skipped":true,"reason":"repair_not_requested"'
 		return 0
 	fi
-	facts="$(call_core runtime facts --json)" || { rc=$?; printf '%s\n' "$facts"; return "$rc"; }
+	local facts_file
+	facts_file="$(mktemp /tmp/localclash-net-facts.XXXXXX)" || return 1
+	rc=0
+	restore_step runtime_facts "$facts_file" call_core runtime facts --json || rc=$?
+	facts="$(cat "$facts_file")"
+	rm -f "$facts_file"
+	if [ "$rc" -ne 0 ]; then
+		printf '%s\n' "$facts"
+		return "$rc"
+	fi
 	schema="$(printf '%s\n' "$facts" | jsonfilter -e '@.status.schema_version' 2>/dev/null)"
 	profile="$(printf '%s\n' "$facts" | jsonfilter -e '@.status.profile_mode' 2>/dev/null)"
 	tun="$(printf '%s\n' "$facts" | jsonfilter -e '@.status.tun_device' 2>/dev/null)"
@@ -6252,9 +6306,12 @@ takeover_net_restore_try() {
 		return 75
 	fi
 	printf '%s\n' "$$" > "$LOCK_DIR/pid"
-	trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT
+	trap '[ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" != "$$" ] || rm -rf "$LOCK_DIR"' EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
+	process_start_ticks "$$" > "$LOCK_DIR/start_ticks"
+	now_epoch > "$LOCK_DIR/started"
+	printf '%s\n' takeover_net_restore > "$LOCK_DIR/stage"
 	takeover_net_restore_attempt "$@"
 	rc=$?
 	rm -rf "$LOCK_DIR" 2>/dev/null || true
@@ -6300,11 +6357,60 @@ takeover_net_restore() {
 	return 1
 }
 
+# Run an alarm independently so a fast operation never sleeps with the lock.
+# The alarm owns no repair authority and never removes a transaction lock.
+restore_step() {
+	local stage output pid alarm sleeper rc child_start
+	stage="$1"
+	output="$2"
+	shift 2
+	if [ "$stage" != incident_status ] && [ -d "$LOCK_DIR" ]; then
+		printf '%s\n' "$stage" > "$LOCK_DIR/stage"
+		now_epoch > "$LOCK_DIR/progress"
+	fi
+	"$@" > "$output" &
+	pid=$!
+	child_start="$(process_start_ticks "$pid")"
+	(
+		sleeper=""
+		trap 'if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null || true; wait "$sleeper" 2>/dev/null || true; fi; exit 0' TERM
+		(exec sleep 45) &
+		sleeper=$!
+		wait "$sleeper" || exit 0
+		kill -0 "$pid" 2>/dev/null || exit 0
+		# Do not target a recycled PID after the original child has exited.
+		[ -z "$child_start" ] || [ "$(process_start_ticks "$pid")" = "$child_start" ] || exit 0
+		: > "$output.timeout"
+		kill_process_tree -KILL "$pid"
+	) </dev/null >/dev/null 2>&1 &
+	alarm=$!
+	rc=0
+	wait "$pid" || rc=$?
+	kill "$alarm" 2>/dev/null || true
+	wait "$alarm" 2>/dev/null || true
+	if [ -f "$output.timeout" ]; then
+		rm -f "$output.timeout"
+		takeover_log_event_safe task_lock step_timeout stage "$stage" pid "$pid"
+		fail step_timeout "网络接管操作超时，已停止本次检查。" > "$output"
+		return 124
+	fi
+	return "$rc"
+}
+
 takeover_restore_run() {
 	local tmpdir effective runtime_running profile_mode rc source error_fields error_code error_message
 	source="${LOCALCLASH_TAKEOVER_RESTORE_SOURCE:-same_boot_repair}"
 	takeover_event_scope
 	takeover_log_event_safe "$source" "restore_started"
+	if [ "$source" = firewall_guard ]; then
+		if ! takeover_repair_ticket_enabled || ! takeover_runtime_state_enabled ||
+			[ -z "${LOCALCLASH_REPAIR_GENERATION:-}" ] ||
+			[ "$(cat "$(dirname "$TAKEOVER_STATE_STATUS")/generation" 2>/dev/null)" != "$LOCALCLASH_REPAIR_GENERATION" ]; then
+			takeover_log_event_safe "$source" restore_skipped reason generation_revoked
+			ok '"changed":false,"skipped":true,"reason":"generation_revoked"'
+			return 0
+		fi
+	fi
 	if takeover_skip_enabled; then
 		log_line "网络接管恢复：测试模式已启用，跳过"
 		takeover_log_event_safe "$source" "restore_skipped" "reason" "test_mode"
@@ -6324,7 +6430,7 @@ takeover_restore_run() {
 	}
 
 	log_line "网络接管恢复：检查当前状态"
-	if call_takeover status --json > "$tmpdir/status.json"; then
+	if restore_step takeover_status "$tmpdir/status.json" call_takeover status --json; then
 		rc=0
 	else
 		rc=$?
@@ -6346,7 +6452,7 @@ takeover_restore_run() {
 
 	if [ "$effective" = "true" ]; then
 		log_line "网络接管恢复：当前已生效"
-		call_takeover reconcile --desired enabled --json > "$tmpdir/reconcile.json"
+		restore_step takeover_reconcile "$tmpdir/reconcile.json" call_takeover reconcile --desired enabled --json
 		rc=$?
 		if [ "$rc" -ne 0 ]; then
 			log_line "网络接管恢复：当前规则有效，但修复状态协调失败"
@@ -6372,7 +6478,7 @@ takeover_restore_run() {
 	if [ "$runtime_running" = "true" ]; then
 		log_line "网络接管恢复：运行时已运行，重新应用接管"
 		takeover_log_event_safe "$source" "repair_apply_started"
-		if call_takeover apply --json > "$tmpdir/apply.json"; then
+		if restore_step takeover_apply "$tmpdir/apply.json" call_takeover apply --json; then
 			rc=0
 		else
 			rc=$?
@@ -6413,7 +6519,30 @@ boot_restore_startup_allowed() {
 	[ "$uptime" -le "$max_uptime" ]
 }
 
+# A veto for this boot only. It never grants permission to apply or repair.
+cancel_boot_restore() {
+	: > "$LOCK_DIR.boot-cancelled" || return 1
+	"$@"
+}
+
 boot_restore_startup_run() {
+	local delay rc boot_retry_delay boot_attempt
+	boot_attempt=0
+	for delay in 5 10 20 0; do
+		boot_retry_delay="$delay"
+		boot_attempt=$((boot_attempt+1))
+		rc=0
+		with_lock boot_restore_attempt || rc=$?
+		[ "$rc" -eq 75 ] && [ "$delay" -gt 0 ] || return "$rc"
+		sleep "$delay" || return 1
+	done
+}
+
+boot_restore_attempt() {
+	if [ -f "$LOCK_DIR.boot-cancelled" ] || takeover_restore_requested; then
+		ok '"changed":false,"skipped":true,"summary":"本次开机接管已取消或已完成。"'
+		return 0
+	fi
 	if ! boot_restore_startup_allowed; then
 		log_line "开机自动恢复：当前不是开机窗口，跳过"
 		ok '"changed":false,"skipped":true,"summary":"当前不是开机自动恢复窗口，跳过。",'"$(boot_restore_json)"
@@ -6853,18 +6982,18 @@ JSON
 	runtime_start_takeover_run) with_lock runtime_start_takeover_run ;;
 	runtime_restart) start_runtime_restart ;;
 	runtime_restart_task_run) runtime_restart_task_run "${3:-}" ;;
-	runtime_stop) with_lock runtime_stop ;;
+	runtime_stop) with_lock cancel_boot_restore runtime_stop ;;
 	boot_restore_status) boot_restore_status ;;
 	boot_restore_enable) with_lock boot_restore_enable ;;
-	boot_restore_disable) with_lock boot_restore_disable ;;
-	boot_restore_startup_run) with_lock boot_restore_startup_run ;;
+	boot_restore_disable) with_lock cancel_boot_restore boot_restore_disable ;;
+	boot_restore_startup_run) boot_restore_startup_run ;;
 	boot_restore_run) with_lock boot_restore_run ;;
 	takeover_status) takeover_status ;;
 	takeover_logs) takeover_logs ;;
 	takeover_apply) with_lock takeover_apply ;;
 	takeover_restore) with_lock takeover_restore_run ;;
 	takeover_net_restore) takeover_net_restore "${3:-}" "${4:-}" ;;
-	takeover_stop) with_lock takeover_stop ;;
+	takeover_stop) with_lock cancel_boot_restore takeover_stop ;;
 	takeover_trace) shift 2; takeover_trace "$@" ;;
 	reset) with_lock reset ;;
 	service_status) service_status ;;
