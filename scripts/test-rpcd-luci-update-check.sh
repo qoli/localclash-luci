@@ -13,6 +13,10 @@ cat > "${tmp_dir}/bin/opkg" <<'EOF'
 #!/usr/bin/env sh
 case "$1" in
 	status)
+		if [ "$2" = base-files ]; then
+			echo 'Status: install ok installed'
+			exit 0
+		fi
 		if [ "${LOCALCLASH_TEST_NO_VERSION:-0}" = "1" ]; then
 			exit 0
 		fi
@@ -69,6 +73,8 @@ awk '/^method="\$\{1:-\}"/ { exit } { print }' "${helper}" > "${tmp_dir}/functio
 # shellcheck disable=SC1090
 . "${tmp_dir}/functions.sh"
 
+OPENWRT_RELEASE_FILE="$tmp_dir/openwrt_release"
+echo "DISTRIB_RELEASE='24.10.8'" > "$OPENWRT_RELEASE_FILE"
 LOG="${tmp_dir}/helper.log"
 MIRROR_CACHE_DIR="${tmp_dir}/mirror-cache"
 GITHUB_API_MIRRORS="https://slow.test https://invalid.test https://missing-asset.test https://valid.test"

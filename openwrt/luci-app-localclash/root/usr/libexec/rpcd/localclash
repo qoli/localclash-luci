@@ -4,6 +4,7 @@ CORE="${LOCALCLASH_CORE:-/usr/local/bin/localclash}"
 TAKEOVER_MANAGER="${LOCALCLASH_TAKEOVER_MANAGER:-/usr/libexec/localclash/takeover}"
 DNS_GUARD="${LOCALCLASH_DNS_GUARD:-/usr/libexec/localclash/dns-guard}"
 STATE_DIR="${LOCALCLASH_STATE_DIR:-/root/localclash}"
+OPENWRT_RELEASE_FILE=/etc/openwrt_release
 SERVICE="/etc/init.d/localclash-mcp"
 SUBSCRIPTION_SCHEDULER_SERVICE="${LOCALCLASH_SUBSCRIPTION_SCHEDULER_SERVICE:-/etc/init.d/localclash-subscription-scheduler}"
 POOL_SCHEDULER_SERVICE="${LOCALCLASH_POOL_SCHEDULER_SERVICE:-/etc/init.d/localclash-pool-scheduler}"
@@ -382,7 +383,7 @@ luci_package_json() {
 	installed=false
 	manager=unknown
 	version=""
-	manager="$(luci_package_manager 2>/dev/null || printf 'unknown\n')"
+	manager="$(luci_package_manager)" || manager=unknown
 	if [ "$manager" != "unknown" ]; then
 		version="$(luci_installed_package_version "$manager")"
 		[ -n "$version" ] && installed=true
@@ -390,16 +391,54 @@ luci_package_json() {
 	printf '"luci_package":{"installed":%s,"name":"luci-app-localclash","version":"%s","manager":"%s","latest_url":"https://github.com/qoli/localclash-luci/releases/latest","release_api":"%s"}' "$installed" "$(json_escape "$version")" "$(json_escape "$manager")" "$(json_escape "$LUCI_RELEASE_API")"
 }
 
+luci_expected_package_manager() {
+	[ -r "$OPENWRT_RELEASE_FILE" ] || return 0
+	# Read the release as data. SNAPSHOT and vendor labels require probing.
+	awk -F= '$1 == "DISTRIB_RELEASE" {
+		v = $2
+		gsub(/^["\047]|["\047]$/, "", v)
+		if (v ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$/) {
+			split(v, part, /[.]/)
+			print (part[1]+0 > 25 || (part[1]+0 == 25 && part[2]+0 >= 12)) ? "apk" : "opkg"
+		}
+		exit
+	}' "$OPENWRT_RELEASE_FILE"
+}
+
+luci_package_manager_ready() {
+	# A leftover executable alone does not establish an installed package database.
+	case "$1" in
+		apk) apk info -e base-files >/dev/null 2>&1 ;;
+		opkg) opkg status base-files 2>/dev/null | grep -q '^Status: .* installed$' ;;
+	esac
+}
+
 luci_package_manager() {
-	if command -v opkg >/dev/null 2>&1; then
-		printf 'opkg\n'
+	local expected detected candidate
+	expected="$(luci_expected_package_manager)"
+	if [ -n "$expected" ]; then
+		if ! luci_package_manager_ready "$expected"; then
+			printf '系统版本要求使用 %s，但无法确认 base-files 已安装。请检查该命令及其软件包数据库。\n' "$expected"
+			return 1
+		fi
+		printf '%s\n' "$expected"
 		return 0
 	fi
-	if command -v apk >/dev/null 2>&1; then
-		printf 'apk\n'
-		return 0
+
+	detected=""
+	for candidate in apk opkg; do
+		luci_package_manager_ready "$candidate" || continue
+		if [ -n "$detected" ]; then
+			printf '无法识别系统版本，apk 和 opkg 均报告已安装 base-files，无法确定应使用的软件包管理器。\n'
+			return 1
+		fi
+		detected="$candidate"
+	done
+	if [ -z "$detected" ]; then
+		printf '无法识别系统版本，apk 和 opkg 均无法确认 base-files 已安装。\n'
+		return 1
 	fi
-	return 1
+	printf '%s\n' "$detected"
 }
 
 luci_installed_package_version() {
@@ -783,7 +822,7 @@ luci_update_check() {
 		return 1
 	fi
 	manager="$(luci_package_manager)" || {
-		fail "package_manager_missing" "未检测到 opkg 或 apk，无法检查 LuCI 更新。"
+		fail "package_manager_unavailable" "$manager"
 		return 1
 	}
 	current_version="$(luci_installed_package_version "$manager")"
@@ -847,7 +886,7 @@ luci_update() {
 		return 1
 	fi
 	manager="$(luci_package_manager)" || {
-		fail "package_manager_missing" "未检测到 opkg 或 apk，无法自动更新 LuCI。"
+		fail "package_manager_unavailable" "$manager"
 		return 1
 	}
 	tmpdir="$(mktemp -d /tmp/localclash-luci-update.XXXXXX)" || {
