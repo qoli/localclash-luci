@@ -25,6 +25,14 @@
       "path": "localclash/subscription"
     }
   },
+  "admin/services/localclash/groups": {
+    "title": "出口分组",
+    "order": 23,
+    "action": {
+      "type": "view",
+      "path": "localclash/groups"
+    }
+  },
   "admin/services/localclash/custom-sites": {
     "title": "网站分流",
     "order": 25,

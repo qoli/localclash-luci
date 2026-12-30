@@ -229,9 +229,9 @@ grep -q '"event":"stop_finished".*"result":"failure".*"exit_code":"29"' "$TAKEOV
 MOCK_TAKEOVER_STOP_RC=0
 
 diagnostics="$(takeover_logs)"
-printf '%s\n' "$diagnostics" | grep -q '"current_snapshot"' || fail_test "takeover diagnostics missing current snapshot"
-printf '%s\n' "$diagnostics" | grep -q '"current_status"' || fail_test "takeover diagnostics missing current status"
-printf '%s\n' "$diagnostics" | grep -q 'test-boot-id' || fail_test "takeover diagnostics missing boot id"
+grep -q '"current_snapshot"' <<< "$diagnostics" || fail_test "takeover diagnostics missing current snapshot"
+grep -q '"current_status"' <<< "$diagnostics" || fail_test "takeover diagnostics missing current status"
+grep -q 'test-boot-id' <<< "$diagnostics" || fail_test "takeover diagnostics missing boot id"
 printf '%s\n' "$diagnostics" | python3 -c 'import json, sys; json.load(sys.stdin)' || fail_test "takeover diagnostics is not valid JSON"
 python3 -c 'import json, sys; [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]' "$TAKEOVER_LOG" || fail_test "takeover event log is not valid JSONL"
 

@@ -137,6 +137,10 @@ case "$expr" in
 	@.status.profile_mode)
 		printf '%s\n' "$content" | sed -n 's/.*"profile_mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 		;;
+	@.status.compiled_intent.policy_template)
+		printf '%s\n' "$content" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"]["compiled_intent"].get("policy_template",""))'
+		;;
+	@.status.compiled_intent.exists) json_bool exists ;;
 	@.status.runtime_profile.mode)
 		printf '%s\n' "$content" | sed -n 's/.*"runtime_profile"[[:space:]]*:[[:space:]]*{[^}]*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 		;;
@@ -412,6 +416,7 @@ call_core() {
 			printf '{"status":{"configured":%s}}\n' "${MOCK_CONFIGURED:-true}"
 			;;
 		"subscription refresh --json")
+			[ "${LOCALCLASH_KEEP_POLICY_PATCHES:-0}" = 1 ] || fail_test "unchecked sync must retain the installed policy"
 			assert_material_core "$*"
 			if [ "${MOCK_SUBSCRIPTION_REFRESH_FAIL:-0}" = "1" ]; then
 				printf 'provider timeout\n' >&2
@@ -424,7 +429,7 @@ call_core() {
 			fi
 			;;
 		"config status --json")
-			printf '{"status":{"runtime_profile":{"mode":"router","core":"smart"}}}\n'
+			printf '{"status":{"compiled_intent":{"exists":true,"policy_template":"%s"},"runtime_profile":{"mode":"router","core":"smart"}}}\n' "${MOCK_CURRENT_TEMPLATE:-localclash-default}"
 			;;
 		config\ apply-template\ --input\ *\ --json)
 			assert_material_core "$*"
@@ -834,9 +839,10 @@ printf '%s\n' "$result" | grep -q '"direct_count":1' || fail_test "custom-site d
 printf '%s\n' "$result" | grep -q '"reject_count":1' || fail_test "custom-site reject count evidence missing: ${result}"
 printf '%s\n' "$result" | grep -q '"reject_sha256"' || fail_test "custom-site reject hash evidence missing: ${result}"
 grep -q '"sync_default_policy":true' "${STATE_DIR}/luci-preferences.json" || fail_test "one-click run did not persist true sync preference"
-grep -q '"reset_patches":[[:space:]]*true' "${tmp_dir}/template-sync-input.json" || fail_test "template sync did not request a complete patch reset"
+grep -q '"reset_patches":[[:space:]]*true' "${tmp_dir}/template-sync-input.json" && fail_test "template sync must not erase user patches"
 grep -q '"refresh_subscription":[[:space:]]*true' "${tmp_dir}/template-sync-input.json" || fail_test "template sync did not request an atomic subscription refresh"
-grep -q '"refresh_policy_template_patches"' "${tmp_dir}/template-sync-input.json" && fail_test "template sync must not preserve user patches"
+grep -q '"refresh_policy_template_patches":[[:space:]]*true' "${tmp_dir}/template-sync-input.json" || fail_test "template sync did not preserve user patches"
+grep -q '"template":[[:space:]]*"localclash-default"' "${tmp_dir}/template-sync-input.json" || fail_test "default template changed"
 grep -q '"core":[[:space:]]*"smart"' "${tmp_dir}/template-sync-input.json" || fail_test "template sync did not preserve current smart core"
 
 sed -E 's#--input /tmp/localclash-one-click-update[.][^ ]+/template-sync[.]json#--input <template-sync>#' "${tmp_dir}/trace" > "${tmp_dir}/trace.normalized"
@@ -867,6 +873,17 @@ EOF
 if ! diff -u "$expected" "${tmp_dir}/trace.normalized"; then
 	fail_test "sync default policy order mismatch"
 fi
+
+: > "${tmp_dir}/trace"
+rm -f "${tmp_dir}/custom-sites-read-count"
+set_task_input '{"version":1,"sync_default_policy":true}'
+export MOCK_CURRENT_TEMPLATE=minimal
+result="$(run_one_click_update)"
+unset MOCK_CURRENT_TEMPLATE
+clear_task_input
+assert_json "$result"
+grep -q '"template":[[:space:]]*"minimal"' "${tmp_dir}/template-sync-input.json" || fail_test "sync replaced the selected minimal template"
+grep -q '"allow_overwrite_modified":[[:space:]]*false' "${tmp_dir}/template-sync-input.json" || fail_test "unexpected template switch override"
 
 : > "${tmp_dir}/trace"
 rm -f "${tmp_dir}/custom-sites-read-count"

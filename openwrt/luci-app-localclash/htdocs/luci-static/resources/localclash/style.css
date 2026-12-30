@@ -369,6 +369,16 @@ body[data-page^="admin-services-localclash"] .modal input[type="radio"] {
 .localclash-pool-switch input:disabled + .localclash-pool-switch-track { opacity: .65; cursor: not-allowed; }
 .localclash-view .localclash-error { color: var(--lc-danger); }
 
+.localclash-group-picker, .localclash-group-row { display: flex; align-items: center; gap: 12px; }
+.localclash-group-picker select { flex: 1; width: 0; min-width: 0; max-width: 420px; }
+.localclash-group-row { justify-content: space-between; padding: 12px 0; border-top: 1px solid var(--lc-line); }
+.localclash-group-row:first-child { padding-top: 0; border-top: 0; }
+.localclash-group-row:last-child { padding-bottom: 0; }
+.localclash-group-row strong { color: var(--lc-ink); font-size: 15px; }
+.localclash-group-row small, .localclash-group-hint { display: block; margin-top: 6px; color: var(--lc-muted); font-size: 13px; line-height: 1.5; }
+.localclash-groups .btn { flex: none; }
+.localclash-groups [role="status"]:not(:empty) { margin-top: 12px; }
+
 .localclash-custom-sites-header { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
 .localclash-custom-sites-header-copy { min-width: 0; max-width: 720px; }
 .localclash-custom-sites-header .btn { flex: none; }

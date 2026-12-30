@@ -39,7 +39,7 @@ fi
 )
 
 grep -q 'run_with_heartbeat_until_complete "一键更新：正在刷新订阅"' "$helper"
-grep -q 'run_with_heartbeat_until_complete "一键更新：正在同步最新默认策略"' "$helper"
+grep -q 'run_with_heartbeat_until_complete "一键更新：正在同步当前模板"' "$helper"
 grep -q 'run_with_heartbeat_until_complete "订阅设置：正在刷新订阅"' "$helper"
 grep -Fq 'run_with_heartbeat_timeout "${LOCALCLASH_TASK_STEP_TIMEOUT:-0}" "一键更新：正在更新 Mihomo 核心"' "$helper"
 

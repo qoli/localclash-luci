@@ -288,6 +288,8 @@ function taskLabel(task) {
 		return _('检查 LuCI 更新');
 	case 'subscription_set':
 		return _('订阅设置');
+	case 'policy_group':
+		return _('出口分组');
 	case 'bootstrap_default':
 		return _('初始化');
 	default:
@@ -795,7 +797,7 @@ function bootstrapOptions() {
 				}),
 				E('span', {}, [
 					E('strong', {}, [ _('默认策略（推荐）') ]),
-					E('small', {}, [ _('使用完整的 localClash 默认策略。') ])
+					E('small', {}, [ _('在基础分流上启用线路池分组和六个常用分组，可在“出口分组”中添加或删除服务。') ])
 				])
 			]),
 			E('label', { 'class': 'localclash-choice-option' }, [
@@ -805,8 +807,8 @@ function bootstrapOptions() {
 					'value': 'minimal'
 				}),
 				E('span', {}, [
-					E('strong', {}, [ _('精简配置') ]),
-					E('small', {}, [ _('只保留必要配置，适合自行维护策略。') ])
+					E('strong', {}, [ _('基础模板') ]),
+					E('small', {}, [ _('保留完整分流规则，代理服务共用一个出口。基础模板不提供独立服务分组。') ])
 				])
 			])
 		])
@@ -1359,9 +1361,9 @@ function oneClickUpdatePreferenceControl() {
 				}).finally(function() { box.disabled = false; });
 			}
 		}), 'localclash-overview-sync-default-policy'),
-		E('span', { 'class': 'localclash-inline-check-title' }, [ _('同步最新默认策略（推荐）') ]),
+		E('span', { 'class': 'localclash-inline-check-title' }, [ _('同步当前策略模板（推荐）') ]),
 		E('span', { 'class': 'localclash-inline-check-help' }, [
-			valid ? _('会用最新内置默认策略完全覆盖本地策略补丁；取消勾选可保留当前本地策略。') : _('读取更新偏好失败，已暂停一键更新。请刷新页面重试。')
+			valid ? _('更新当前模板的规则和分组定义，保留你添加或删除的分组及自定义补丁。取消勾选后，本次更新沿用现有策略。') : _('读取更新偏好失败，已暂停一键更新。请刷新页面重试。')
 		])
 	]);
 }
@@ -1377,7 +1379,7 @@ function preserveCustomSitesIndicator() {
 		}),
 		E('span', { 'class': 'localclash-inline-check-title' }, [ _('保留自定义网站列表') ]),
 		E('span', { 'class': 'localclash-inline-check-help' }, [
-			_('固定保留自定义代理、直连和禁止访问网站列表，不受默认策略同步影响。')
+			_('固定保留自定义代理、直连和禁止访问网站列表，不受模板同步影响。')
 		])
 	]);
 }
@@ -1463,7 +1465,7 @@ function updateStageLabel(phase) {
 	return ({
 		luci: _('检查 LuCI 安装包'), core: _('检查 localClash 核心与基础文件'),
 		mihomo: _('核对 Mihomo 核心'), dashboard: _('核对 Dashboard'),
-		subscription: _('刷新订阅'), policy: _('同步默认策略与订阅'),
+		subscription: _('刷新订阅'), policy: _('同步策略模板与订阅'),
 		pools: _('准备线路池'), validating: _('验证配置'), applying: _('应用更新'),
 		verifying: _('检查服务状态')
 	})[phase] || _('准备更新材料');
@@ -1512,7 +1514,7 @@ function renderUpdateReport(task) {
 			var contentChanged = (refreshed.subscription || refreshed).content_changed;
 			summary.push(contentChanged === false ? _('订阅无变化') : _('订阅已刷新'));
 			if (refreshed.template && refreshed.template.patch_registry)
-				summary.push(refreshed.template.patch_registry.imported ? _('默认策略已同步') : _('默认策略无变化'));
+				summary.push(refreshed.template.patch_registry.imported ? _('策略模板已同步') : _('策略模板无变化'));
 		}
 		if (result.custom_sites_preservation && result.custom_sites_preservation.verified)
 			summary.push(_('自定义网站已核对'));

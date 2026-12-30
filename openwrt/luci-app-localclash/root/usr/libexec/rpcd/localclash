@@ -1048,7 +1048,7 @@ write_task_running() {
 	extra=""
 	if [ "$task" = one_click_update ]; then
 		extra=',"task_id":"'"$(json_escape "$3")"'"'
-	elif [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
+	elif [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ] || [ "$task" = policy_group ]; then
 		extra=',"cancellable":false,"task_id":"'"$(json_escape "$3")"'"'
 	fi
 	if [ "$task" = pool_capability ]; then
@@ -1112,7 +1112,7 @@ write_task_done() {
 	extra=""
 	if [ "$task" = one_click_update ]; then
 		extra=',"task_id":"'"$(json_escape "$(jsonfilter -i "$TASK_STATUS" -e '@.task_id')")"'"'
-	elif [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
+	elif [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ] || [ "$task" = policy_group ]; then
 		extra=',"cancellable":false,"task_id":"'"$(json_escape "$(jsonfilter -i "$TASK_STATUS" -e '@.task_id')")"'"'
 	elif [ "$cancellable" = false ]; then
 		extra=',"cancellable":false'
@@ -1431,6 +1431,8 @@ task_cancel() {
 				fail "task_not_cancellable" "订阅已进入运行时重启和网络接管验证阶段，不能中途取消；关闭页面不会停止任务。"
 			elif [ "$task" = subscription_schedule ]; then
 				fail "task_not_cancellable" "订阅更新和热加载任务不能中途取消；关闭页面不会停止任务。"
+			elif [ "$task" = policy_group ]; then
+				fail "task_not_cancellable" "出口分组正在应用。关闭页面后任务会继续执行。"
 			elif [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
 				fail "task_not_cancellable" "线路池设置正在应用。关闭页面后任务会继续执行。"
 			else
@@ -3976,7 +3978,7 @@ one_click_update_continue() {
 
 one_click_update_continue_execute() {
 	local proof pending already_applied any_changed subscription_changed outcome core_changed luci_changed policy_changed component warning_list warning_body
-	local tmpdir sync_default_policy runtime_was_running takeover_was_effective profile_mode subscription_ready subscription_refresh_json policy_template_sync_json custom_sites_preservation custom_sites_before_fields custom_sites_after_fields mihomo_changed dashboard_changed runtime_recovered takeover_recovered mcp_healthy current_mode current_core commit_strategy software_checkpoint_json material_checkpoint_json warnings_json completion_summary
+	local tmpdir sync_default_policy runtime_was_running takeover_was_effective profile_mode subscription_ready subscription_refresh_json policy_template_sync_json custom_sites_preservation custom_sites_before_fields custom_sites_after_fields mihomo_changed dashboard_changed runtime_recovered takeover_recovered mcp_healthy current_template current_mode current_core commit_strategy software_checkpoint_json material_checkpoint_json warnings_json completion_summary
 	tmpdir="$1"
 	sync_default_policy="$2"
 	runtime_was_running="$3"
@@ -3994,7 +3996,7 @@ one_click_update_continue_execute() {
 	subscription_refresh_json='null'
 	warnings_json='[]'
 	completion_summary='一键更新已完成。'
-	policy_template_sync_json='{"ok":true,"changed":false,"skipped":true,"summary":"未选择同步最新默认策略。"}'
+	policy_template_sync_json='{"ok":true,"changed":false,"skipped":true,"summary":"未选择同步当前模板。"}'
 	custom_sites_preservation='null'
 	mihomo_changed=false
 	dashboard_changed=false
@@ -4094,7 +4096,7 @@ one_click_update_continue_execute() {
 		return 1
 	}
 	if [ "$subscription_ready" = "true" ] && [ "$sync_default_policy" != "true" ]; then
-		if ! LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在刷新订阅" "$tmpdir/subscription-refresh.json" call_core subscription refresh --json; then
+		if ! LOCALCLASH_KEEP_POLICY_PATCHES=1 LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在刷新订阅" "$tmpdir/subscription-refresh.json" call_core subscription refresh --json; then
 			log_line "一键更新：订阅刷新失败；运行时尚未切换"
 			cat "$tmpdir/subscription-refresh.json"
 			rm -rf "$tmpdir"
@@ -4102,8 +4104,8 @@ one_click_update_continue_execute() {
 		fi
 		subscription_refresh_json="$(cat "$tmpdir/subscription-refresh.json")"
 	elif [ "$subscription_ready" = "true" ]; then
-		subscription_refresh_json='{"ok":true,"changed":false,"deferred":true,"summary":"订阅刷新和线路池准备将随默认策略一起处理。"}'
-		log_line "一键更新：订阅刷新已并入默认策略材料事务"
+		subscription_refresh_json='{"ok":true,"changed":false,"deferred":true,"summary":"订阅刷新和线路池准备将随当前模板一起处理。"}'
+		log_line "一键更新：订阅刷新已并入策略模板材料事务"
 	else
 		subscription_refresh_json='{"ok":true,"changed":false,"summary":"未配置订阅，跳过订阅和配置材料检查点。","skipped":true}'
 		material_checkpoint_json='{"ok":true,"changed":false,"skipped":true,"summary":"未配置订阅，现行运行时材料保持不变。"}'
@@ -4112,7 +4114,7 @@ one_click_update_continue_execute() {
 
 	if [ "$subscription_ready" = "true" ] && [ "$sync_default_policy" = "true" ]; then
 		one_click_phase "$tmpdir" policy
-		log_line "一键更新：准备同步最新默认策略"
+		log_line "一键更新：准备同步当前模板"
 		if ! call_core custom-sites list --json > "$tmpdir/custom-sites-before.json"; then
 			log_line "一键更新：无法读取同步前的用户自定义网站列表"
 			cat "$tmpdir/custom-sites-before.json" 2>/dev/null || true
@@ -4125,17 +4127,35 @@ one_click_update_continue_execute() {
 			return 1
 		}
 		if ! call_core config status --json > "$tmpdir/config-status.json"; then
-			log_line "一键更新：配置状态读取失败，无法同步默认策略"
+			log_line "一键更新：配置状态读取失败，无法同步策略模板"
 			cat "$tmpdir/config-status.json" 2>/dev/null || true
 			rm -rf "$tmpdir"
 			return 1
 		fi
+		current_template="$(jsonfilter -i "$tmpdir/config-status.json" -e '@.status.compiled_intent.policy_template' 2>/dev/null || true)"
+		case "$current_template" in
+			minimal|localclash-default) ;;
+			"")
+				if [ "$(jsonfilter -i "$tmpdir/config-status.json" -e '@.status.compiled_intent.exists' 2>/dev/null)" = false ]; then
+					current_template=localclash-default
+				else
+					fail "policy_template_unknown" "无法确认当前策略模板，已停止同步。"
+					rm -rf "$tmpdir"
+					return 1
+				fi
+				;;
+			*)
+				fail "policy_template_unsupported" "当前策略模板不支持自动同步。"
+				rm -rf "$tmpdir"
+				return 1
+				;;
+		esac
 		current_mode="$(jsonfilter -i "$tmpdir/config-status.json" -e '@.status.runtime_profile.mode' 2>/dev/null || true)"
 		current_core="$(jsonfilter -i "$tmpdir/config-status.json" -e '@.status.runtime_profile.core' 2>/dev/null || true)"
 		case "$current_mode" in
 			normal|router) ;;
 			*)
-				fail_with_details "runtime_profile_status_invalid" "无法读取当前 runtime profile mode，已停止同步默认策略。" '"mode":"'"$(json_escape "$current_mode")"'"'
+				fail_with_details "runtime_profile_status_invalid" "无法读取当前 runtime profile mode，已停止同步策略模板。" '"mode":"'"$(json_escape "$current_mode")"'"'
 				rm -rf "$tmpdir"
 				return 1
 				;;
@@ -4143,7 +4163,7 @@ one_click_update_continue_execute() {
 		case "$current_core" in
 			meta|smart) ;;
 			*)
-				fail_with_details "runtime_profile_status_invalid" "无法读取当前 runtime core，已停止同步默认策略。" '"core":"'"$(json_escape "$current_core")"'"'
+				fail_with_details "runtime_profile_status_invalid" "无法读取当前 runtime core，已停止同步策略模板。" '"core":"'"$(json_escape "$current_core")"'"'
 				rm -rf "$tmpdir"
 				return 1
 				;;
@@ -4151,16 +4171,16 @@ one_click_update_continue_execute() {
 		cat > "$tmpdir/template-sync.json" <<JSON
 {
   "version": 1,
-  "template": "localclash-default",
+  "template": "$current_template",
   "runtime_profile": "$current_mode",
   "core": "$current_core",
-  "allow_overwrite_modified": true,
-  "reset_patches": true,
+  "allow_overwrite_modified": false,
+  "refresh_policy_template_patches": true,
   "refresh_subscription": true
 }
 JSON
-		if ! LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在同步最新默认策略" "$tmpdir/policy-template-sync.json" call_core config apply-template --input "$tmpdir/template-sync.json" --json; then
-			log_line "一键更新：默认策略同步失败"
+		if ! LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在同步当前模板" "$tmpdir/policy-template-sync.json" call_core config apply-template --input "$tmpdir/template-sync.json" --json; then
+			log_line "一键更新：当前模板同步失败"
 			cat "$tmpdir/policy-template-sync.json"
 			rm -rf "$tmpdir"
 			return 1
@@ -4179,14 +4199,14 @@ JSON
 			return 1
 		}
 		if [ "$custom_sites_before_fields" != "$custom_sites_after_fields" ]; then
-			fail_with_details "custom_sites_preservation_failed" "同步最新默认策略后，用户自定义网站列表的数量或 SHA256 发生变化。" '"before":'"$(custom_sites_preservation_json "$custom_sites_before_fields")"',"after":'"$(custom_sites_preservation_json "$custom_sites_after_fields")"
+			fail_with_details "custom_sites_preservation_failed" "同步当前模板后，用户自定义网站列表的数量或 SHA256 发生变化。" '"before":'"$(custom_sites_preservation_json "$custom_sites_before_fields")"',"after":'"$(custom_sites_preservation_json "$custom_sites_after_fields")"
 			rm -rf "$tmpdir"
 			return 1
 		fi
 		custom_sites_preservation='{"verified":true,"before":'"$(custom_sites_preservation_json "$custom_sites_before_fields")"',"after":'"$(custom_sites_preservation_json "$custom_sites_after_fields")"'}'
 		log_line "一键更新：用户自定义网站列表已验证保留"
 	else
-		log_line "一键更新：未选择同步最新默认策略"
+		log_line "一键更新：未选择同步当前模板"
 	fi
 
 	# Older cores complete the subscription transaction without publishing intermediate progress.
@@ -4710,12 +4730,70 @@ pool_capability_value() {
 	jsonfilter -s "$result" -e '@.status.enabled' 2>/dev/null
 }
 
-start_pool_setting() {
+policy_groups_get() {
+	local result
+	if result="$(call_core config groups --json)" && [ "$(jsonfilter -s "$result" -e '@.ok' 2>/dev/null)" = true ]; then
+		printf '%s\n' "$result"
+		return 0
+	fi
+	if [ "$(jsonfilter -s "$result" -e '@.ok' 2>/dev/null)" = false ]; then
+		printf '%s\n' "$result"
+		return 1
+	fi
+	fail "policy_groups_unavailable" "请先更新 localClash 核心和基础资源，再管理出口分组。"
+	return 1
+}
+
+policy_group_request_valid() {
+	local id operation
+	id="$(jsonfilter -s "$1" -e '@.id' 2>/dev/null)" || return 1
+	operation="$(jsonfilter -s "$1" -e '@.operation' 2>/dev/null)" || return 1
+	case "$operation" in add|remove) ;; *) return 1 ;; esac
+	case "$id" in ""|-*|*-|*--*|*[!a-z0-9-]*) return 1 ;; esac
+}
+
+apply_policy_group() {
+	local payload operation id result changed reloaded
+	payload="$(cat "$TASK_INPUT")"
+	if ! policy_group_request_valid "$payload"; then
+		fail "policy_group_invalid" "请选择要添加或删除的出口分组。"
+		return 1
+	fi
+	id="$(jsonfilter -s "$payload" -e '@.id')"
+	operation="$(jsonfilter -s "$payload" -e '@.operation')"
+	if result="$(call_core config groups "--$operation" "$id" --json)" && [ "$(jsonfilter -s "$result" -e '@.ok' 2>/dev/null)" = true ]; then
+		changed="$(jsonfilter -s "$result" -e '@.changed' 2>/dev/null)"
+		reloaded="$(jsonfilter -s "$result" -e '@.status.reloaded' 2>/dev/null)"
+		case "$changed:$reloaded" in
+			true:true|true:false|false:false) ;;
+			*) fail "policy_group_response_invalid" "分组结果不完整，请刷新页面核对当前分组。"; return 1 ;;
+		esac
+		ok '"summary":"出口分组已保存。","changed":'"$changed"',"status":{"id":"'"$id"'","operation":"'"$operation"'","reloaded":'"$reloaded"'}'
+		return 0
+	fi
+	if [ "$(jsonfilter -s "$result" -e '@.ok' 2>/dev/null)" = false ]; then
+		printf '%s\n' "$result"
+	else
+		fail "policy_group_update_failed" "未收到有效的分组更新结果，请检查本地核心版本与任务日志。"
+	fi
+	return 1
+}
+
+start_config_setting() {
 	local task payload enabled task_id bg_pid summary
 	task="$1"
 	payload="$(strip_ubus_rpc_session "$(cat)")"
 	enabled="$(jsonfilter -s "$payload" -e '@.enabled' 2>/dev/null || true)"
 	case "$task:$enabled" in
+		policy_group:)
+			if ! policy_group_request_valid "$payload"; then
+				fail "policy_group_invalid" "请选择要添加或删除的出口分组。"
+				return 1
+			fi
+			payload='{"operation":"'"$(jsonfilter -s "$payload" -e '@.operation')"'","id":"'"$(jsonfilter -s "$payload" -e '@.id')"'"}'
+			summary="正在验证并应用出口分组。"
+			;;
+		policy_group:*) fail "policy_group_invalid" "请选择要添加或删除的出口分组。"; return 1 ;;
 		pool_schedule:|pool_schedule:true) summary="正在后台保存线路池定时设置。" ;;
 		pool_schedule:*) fail "pool_schedule_required" "线路池启用后必须定时更新。"; return 1 ;;
 		pool_capability:true) summary="正在后台进行首次线路池筛选，完成后自动应用。" ;;
@@ -4738,10 +4816,10 @@ start_pool_setting() {
 	: > "$LOG"
 	if ! printf '%s\n' "$payload" > "$TASK_INPUT" || ! write_task_running "$summary" "$task" "$task_id" "$enabled"; then
 		rm -rf "$LOCK_DIR"
-		fail "task_status_write_failed" "无法记录线路池任务。"
+		fail "task_status_write_failed" "无法记录设置任务。"
 		return 1
 	fi
-	"$HELPER_SELF" call pool_setting_run "$task_id" "$enabled" </dev/null >>"$LOG" 2>&1 &
+	"$HELPER_SELF" call config_setting_run "$task_id" "$enabled" </dev/null >>"$LOG" 2>&1 &
 	bg_pid="$!"
 	write_task_pid "$bg_pid"
 	printf '%s\n' "$bg_pid" > "$LOCK_DIR/pid"
@@ -4798,7 +4876,7 @@ apply_pool_capability() {
 	return 1
 }
 
-pool_setting_run() {
+config_setting_run() {
 	local task_id enabled waited result rc
 	task_id="$1"
 	enabled="$2"
@@ -4811,18 +4889,19 @@ pool_setting_run() {
 	trap '[ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" != "$$" ] || rm -rf "$LOCK_DIR"' EXIT
 	trap 'exit 143' INT TERM
 	[ -n "$task_id" ] && [ "$(jsonfilter -i "$TASK_STATUS" -e '@.task_id' 2>/dev/null)" = "$task_id" ] || return 1
-	log_line "线路池：开始后台任务 task_id=$task_id"
+	log_line "开始后台设置任务 task_id=$task_id"
 	case "$(task_name)" in
 		pool_capability)
 			case "$enabled" in true|false) ;; *) return 1 ;; esac
 			result="$(apply_pool_capability "$enabled")"; rc=$? ;;
 		pool_schedule) result="$(pool_schedule_set < "$TASK_INPUT")"; rc=$? ;;
+		policy_group) result="$(apply_policy_group)"; rc=$? ;;
 		*) return 1 ;;
 	esac
 	printf '%s\n' "$result" > "$TASK_RESULT"
 	write_task_done "$rc" "$result" || return 1
 	rm -f "$TASK_PID"
-	log_line "线路池：后台任务结束 task_id=$task_id exit_code=$rc"
+	log_line "后台设置任务结束 task_id=$task_id exit_code=$rc"
 	return "$rc"
 }
 
@@ -6923,6 +7002,8 @@ case "$method" in
 	  "pool_schedule_get": {},
 	  "pool_schedule_set_async": { "period": "", "enhanced_filter": false },
 	  "pool_schedule_set": { "period": "", "enhanced_filter": false },
+	  "policy_groups_get": {},
+	  "policy_group_set_async": { "operation": "", "id": "" },
 	  "custom_sites_get": {},
 	  "custom_sites_transact": { "operation": "", "pattern": "", "route": "", "id": "" },
 	  "custom_sites_transact_async": { "operation": "", "pattern": "", "route": "", "id": "" },
@@ -6988,13 +7069,15 @@ JSON
 	subscription_schedule_set) with_lock subscription_schedule_set ;;
 	subscription_schedule_run_now) start_subscription_schedule_run ;;
 	pool_capability_get) pool_capability_get ;;
-	pool_capability_set_async) start_pool_setting pool_capability ;;
-	pool_schedule_set_async) start_pool_setting pool_schedule ;;
-	pool_setting_run) pool_setting_run "${3:-}" "${4:-}" ;;
+	pool_capability_set_async) start_config_setting pool_capability ;;
+	pool_schedule_set_async) start_config_setting pool_schedule ;;
+	config_setting_run) config_setting_run "${3:-}" "${4:-}" ;;
 	pool_schedule_get) pool_schedule_get ;;
 	pool_schedule_set) with_lock pool_schedule_set ;;
 	subscription_schedule_run_task) subscription_schedule_run_task "${3:-}" ;;
 	subscription_schedule_tick) subscription_schedule_tick ;;
+	policy_groups_get) policy_groups_get ;;
+	policy_group_set_async) start_config_setting policy_group ;;
 	custom_sites_get) custom_sites_get ;;
 	custom_sites_transact) with_lock custom_sites_transact ;;
 	custom_sites_transact_async) start_custom_sites_transact ;;
